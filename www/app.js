@@ -1,4 +1,5 @@
 var K = "taxi2", S = null, tab = 0, pend = -1, meta = null, lastScreenStatus = "", updStatus = "", lastAutoCheck = 0;
+var expOpen = false, manOpen = false;
 var REPO_SLUG = "__REPO_SLUG__";
 var CUR_BUILD = Number("__BUILD_RUN__") || 0;
 var CUR_VER_NAME = "__VERSION_NAME__";
@@ -623,6 +624,11 @@ function showMeta() {
   e.innerHTML = esc(a.join(" · ")) + (meta.from || meta.to ? "<br>" + esc(shortPlace(meta.from) || "?") + " → " + esc(shortPlace(meta.to) || "?") : "");
 }
 function fd(t) { var d = new Date(t); return p2(d.getDate()) + "." + p2(d.getMonth() + 1) + " " + p2(d.getHours()) + ":" + p2(d.getMinutes()); }
+function toggleBox(which) {
+  if (which === "exp") expOpen = !expOpen;
+  if (which === "man") manOpen = !manOpen;
+  render();
+}
 function go(i) { tab = i; pend = -1; render(); }
 
 function vShift() {
@@ -641,6 +647,23 @@ function vShift() {
       }).join("")
     : '<div class="mu" style="margin-top:6px">Доп. расходов за сегодня нет</div>';
 
+  var expBodyHtml = expOpen
+    ? '<div class="g2"><label>Сумма, ₽<input id="exSum" type="number" step="any" inputmode="decimal" placeholder="300"></label>'
+      + '<label>Категория<select id="exCat"><option value="fuel">Топливо/мойка</option><option value="food">Еда/дорога</option><option value="fine">Штраф/парковка</option><option value="other">Прочее</option></select></label></div>'
+      + '<div class="g2" style="margin-top:8px"><label>Оплата<select id="exPay"><option value="cash">Наличными</option><option value="card">Безнал</option></select></label>'
+      + '<div style="display:flex;align-items:flex-end"><button class="b s" style="margin:0;width:100%" onclick="addExpense()">+ Записать расход</button></div></div>'
+      + '<div id="exMsg" class="mu" style="margin-top:6px"></div>'
+      + '<div style="margin-top:8px">' + expRowsHtml + '</div>'
+    : '<div class="mu" style="margin-top:4px">' + (exList.length ? ('За сегодня расходов: ' + exList.length + ' · ' + f(d.extraExp) + ' (нажмите, чтобы открыть)') : 'Нажмите, чтобы записать расход') + '</div>';
+
+  var manBodyHtml = manOpen
+    ? '<div class="g"><label>Сумма, ₽<input id="s" type="number" step="any" inputmode="decimal"></label><label>Км<input id="k" type="number" step="any" inputmode="decimal"></label><label>Минут<input id="m" type="number" step="any" inputmode="decimal"></label></div>'
+      + '<div class="g2" style="margin-top:8px"><label>Оплата<select id="py"><option value="card">Безнал</option><option value="cash">Наличные</option></select></label><label>Комиссия, ₽<input id="cm" type="number" step="any" inputmode="decimal"></label></div>'
+      + '<div style="margin-top:8px"><label>Автоплатежи, ₽<input id="dd" type="number" step="any" inputmode="decimal"></label></div><div id="mt" class="mu" style="margin-top:8px"></div>'
+      + '<button class="b" onclick="add()">Добавить заказ</button>'
+      + '<label class="b s" style="color:var(--tx);font-size:15px">📷 Запасной вариант: из скриншотов<input type="file" accept="image/*" multiple onchange="ocr(this.files)"></label><div id="oc" class="mu" style="margin-top:8px"></div>'
+    : '<div class="mu" style="margin-top:4px">Нажмите, чтобы ввести заказ вручную или из скриншота</div>';
+
   return '<div class="c big"><div class="mu">Чистыми сегодня</div><div class="n ' + (d.net >= 0 ? "ok" : "bad") + '">' + f(d.net) + '</div>'
     + '<div class="pb"><i style="width:' + pc + '%"></i></div><div class="mu">' + (left > 0 ? 'До цели ' + f(g) + ' осталось ' + f(left) : 'Цель ' + f(g) + ' выполнена 🎉') + rateLine(d) + '</div>'
     + '<div style="margin-top:10px;padding-top:8px;border-top:1px solid rgba(255,255,255,.08)">'
@@ -649,20 +672,10 @@ function vShift() {
     + row("Нал на руках (после трат налом)", f(d.cashInHand), d.cashInHand >= 0 ? "ok" : "bad")
     + '</div></div>'
     + '<div class="c"><div id="tm" class="mu" style="margin-bottom:6px"></div><button class="b s" style="margin:0" onclick="shift()">' + (S.ss ? 'Закончить смену' : 'Начать смену') + '</button></div>'
-    + '<div class="c"><h2>Быстрый расход сегодня</h2>'
-    + '<div class="g2"><label>Сумма, ₽<input id="exSum" type="number" step="any" inputmode="decimal" placeholder="300"></label>'
-    + '<label>Категория<select id="exCat"><option value="fuel">Топливо/мойка</option><option value="food">Еда/дорога</option><option value="fine">Штраф/парковка</option><option value="other">Прочее</option></select></label></div>'
-    + '<div class="g2" style="margin-top:8px"><label>Оплата<select id="exPay"><option value="cash">Наличными</option><option value="card">Безнал</option></select></label>'
-    + '<div style="display:flex;align-items:flex-end"><button class="b s" style="margin:0;width:100%" onclick="addExpense()">+ Записать расход</button></div></div>'
-    + '<div id="exMsg" class="mu" style="margin-top:6px"></div>'
-    + '<div style="margin-top:8px">' + expRowsHtml + '</div></div>'
+    + '<div class="c"><h2 style="cursor:pointer;display:flex;justify-content:space-between;align-items:center" onclick="toggleBox(\'exp\')"><span>Быстрый расход сегодня</span><span>' + (expOpen ? '▾' : '▸') + '</span></h2>' + expBodyHtml + '</div>'
     + '<div class="c"><h2>Живой экран Яндекса</h2><div id="sc" class="mu">' + (TX ? (lastScreenStatus || "Плашка считает входящие заказы, следит за поездкой в пути и сохраняет расчёт.") : "Работает в APK через службу специальных возможностей.") + '</div>'
     + (TX ? '<button class="b s" onclick="importDumps(true)">Забрать завершённые с экрана</button>' : '') + '</div>'
-    + '<div class="c"><h2>Ручной ввод / запасной вариант</h2><div class="g"><label>Сумма, ₽<input id="s" type="number" step="any" inputmode="decimal"></label><label>Км<input id="k" type="number" step="any" inputmode="decimal"></label><label>Минут<input id="m" type="number" step="any" inputmode="decimal"></label></div>'
-    + '<div class="g2" style="margin-top:8px"><label>Оплата<select id="py"><option value="card">Безнал</option><option value="cash">Наличные</option></select></label><label>Комиссия, ₽<input id="cm" type="number" step="any" inputmode="decimal"></label></div>'
-    + '<div style="margin-top:8px"><label>Автоплатежи, ₽<input id="dd" type="number" step="any" inputmode="decimal"></label></div><div id="mt" class="mu" style="margin-top:8px"></div>'
-    + '<button class="b" onclick="add()">Добавить заказ</button>'
-    + '<label class="b s" style="color:var(--tx);font-size:15px">📷 Запасной вариант: из скриншотов<input type="file" accept="image/*" multiple onchange="ocr(this.files)"></label><div id="oc" class="mu" style="margin-top:8px"></div></div>'
+    + '<div class="c"><h2 style="cursor:pointer;display:flex;justify-content:space-between;align-items:center" onclick="toggleBox(\'man\')"><span>Ручной ввод / запасной вариант</span><span>' + (manOpen ? '▾' : '▸') + '</span></h2>' + manBodyHtml + '</div>'
     + '<div class="c"><h2>Расходы сегодня</h2>' + row("Выручка грязными", fExact(d.sum)) + row("Наличные / Безнал", f(d.cashSum) + " / " + f(d.cardSum)) + row("Комиссия", "−" + fExact(d.c)) + row("Налог", "−" + fExact(d.t)) + row("Бензин (по км)", "−" + fExact(d.fu)) + row("Износ и ТО", "−" + fExact(d.w)) + row("Доп. расходы", "−" + fExact(d.extraExp)) + (d.d ? row("Автоплатежи (справочно)", fExact(d.d)) : "") + row("Аренда авто", "−" + fExact(d.r)) + '</div>';
 }
 
@@ -916,11 +929,6 @@ function vSet() {
 }
 function st(k, v) { var x = parseFloat(String(v).replace(",", ".")); S.set[k] = isFinite(x) ? x : 0; save(); }
 
-render();
-hydrateFromNativeDb().then(function () {
-  importDumps(false);
-  setTimeout(function () { checkAndUpdate(true); }, 1500);
-});
 (function () {
   var stEl = document.createElement("style");
   stEl.textContent =
@@ -928,3 +936,9 @@ hydrateFromNativeDb().then(function () {
     "select option{background:#1e1e1c!important;color:#f3f3ef!important;}";
   document.head.appendChild(stEl);
 })();
+
+render();
+hydrateFromNativeDb().then(function () {
+  importDumps(false);
+  setTimeout(function () { checkAndUpdate(true); }, 1500);
+});
