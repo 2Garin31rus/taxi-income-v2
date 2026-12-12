@@ -15,6 +15,7 @@ var syncStatusMsg = "";
 var marketStatsCache = [];
 var authMsg = "";
 var authBusy = false;
+var cloudBackupBusy = false;
 
 var adminNotice = null;
 var adminNoticeDismissed = false;
@@ -48,22 +49,27 @@ function resolveTaxiPlugin() {
 }
 TX = resolveTaxiPlugin();
 
+function buildBackupSnapshot() {
+  return {
+    v: 9,
+    savedAt: Date.now(),
+    set: S.set,
+    o: S.o,
+    exp: S.exp,
+    ss: S.ss || null,
+    syncQueue: S.syncQueue,
+    contributorHash: S.contributorHash,
+    historyExported: !!S.historyExported
+  };
+}
+
 function persistNativeDb() {
   if (!TX) TX = resolveTaxiPlugin();
   if (!TX || typeof TX.saveDb !== "function") return;
   try {
-    var payload = JSON.stringify({
-      v: 9,
-      savedAt: Date.now(),
-      set: S.set,
-      o: S.o,
-      exp: S.exp,
-      ss: S.ss || null,
-      syncQueue: S.syncQueue,
-      contributorHash: S.contributorHash,
-      historyExported: !!S.historyExported,
+    var payload = JSON.stringify(Object.assign(buildBackupSnapshot(), {
       auth: S.auth || null
-    });
+    }));
     TX.saveDb({ json: payload });
   } catch (e) {}
 }
@@ -78,7 +84,7 @@ function save() {
 }
 
 function mergeOrdersFromList(list) {
-  if (!Array.isArray(list) || !list.length) return false;
+  if (!Array.isArray(list) || !list.length) return 0;
   var added = 0;
   list.forEach(function (x) {
     if (!x || !(Number(x.sum) > 0) || !x.t) return;
@@ -90,9 +96,22 @@ function mergeOrdersFromList(list) {
   });
   if (added > 0) {
     S.o.sort(function (a, b) { return a.t - b.t; });
-    return true;
   }
-  return false;
+  return added;
+}
+
+function mergeExpensesFromList(list) {
+  if (!Array.isArray(list) || !list.length) return 0;
+  var added = 0;
+  list.forEach(function (exItem) {
+    if (!exItem || !(Number(exItem.amount) > 0) || !exItem.t) return;
+    var exists = S.exp.some(function (cur) {
+      return (exItem.id && cur.id && String(cur.id) === String(exItem.id))
+        || (Math.abs(Number(cur.t) - Number(exItem.t)) < 2000 && Math.abs(Number(cur.amount) - Number(exItem.amount)) < 0.01);
+    });
+    if (!exists) { S.exp.push(exItem); added++; }
+  });
+  return added;
 }
 
 function hydrateFromNativeDb() {
@@ -130,7 +149,7 @@ function hydrateFromNativeDb() {
         changed = true;
       }
       if (Array.isArray(d.o) && d.o.length) {
-        if (mergeOrdersFromList(d.o)) changed = true;
+        if (mergeOrdersFromList(d.o) > 0) changed = true;
       }
       if (changed) {
         try { localStorage.setItem(K, JSON.stringify(S)); } catch (e) {}
@@ -377,6 +396,168 @@ function setAuthStatus(txt) {
   if (el) el.textContent = txt;
 }
 
+function getUserBearerToken() {
+  if (!S.auth || !S.auth.accessToken) return "";
+  return String(S.auth.accessToken).trim();
+}
+
+async function refreshUserSessionIfNeeded() {
+  if (!S.auth || !S.auth.refreshToken || !hasSupabaseConfig()) return false;
+  var baseUrl = cleanSupabaseUrl();
+  try {
+    var resp = await fetch(baseUrl + "/auth/v1/token?grant_type=refresh_token", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "apikey": SUPABASE_PUBLISHABLE_KEY,
+        "Authorization": "Bearer " + SUPABASE_PUBLISHABLE_KEY
+      },
+      body: JSON.stringify({ refresh_token: S.auth.refreshToken })
+    });
+    if (!resp.ok) return false;
+    var data = await resp.json().catch(function () { return null; });
+    if (data && data.access_token) {
+      applyAuthSession(data, S.auth.provider || "email");
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+async function backupToCloud() {
+  if (cloudBackupBusy) return;
+  if (!hasSupabaseConfig()) {
+    setAuthStatus("Ключи Supabase не подставлены в сборку.");
+    return;
+  }
+  var token = getUserBearerToken();
+  if (!token || !(S.auth && S.auth.userId)) {
+    setAuthStatus("Сначала войдите по e-mail и паролю, чтобы сохранить бэкап в облаке.");
+    return;
+  }
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    setAuthStatus("Нет сети — облачный бэкап недоступен.");
+    return;
+  }
+
+  cloudBackupBusy = true;
+  setAuthStatus("Сохраняю базу и настройки в облако…");
+  var baseUrl = cleanSupabaseUrl();
+  var endpoint = baseUrl + "/rest/v1/user_backups?on_conflict=user_id";
+  var snap = buildBackupSnapshot();
+  var bodyObj = {
+    user_id: S.auth.userId,
+    payload: snap,
+    updated_at: new Date().toISOString()
+  };
+
+  try {
+    var resp = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "apikey": SUPABASE_PUBLISHABLE_KEY,
+        "Authorization": "Bearer " + token,
+        "Prefer": "resolution=merge-duplicates,return=minimal"
+      },
+      body: JSON.stringify(bodyObj)
+    });
+    if (resp.status === 401 && await refreshUserSessionIfNeeded()) {
+      token = getUserBearerToken();
+      resp = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "apikey": SUPABASE_PUBLISHABLE_KEY,
+          "Authorization": "Bearer " + token,
+          "Prefer": "resolution=merge-duplicates,return=minimal"
+        },
+        body: JSON.stringify(bodyObj)
+      });
+    }
+    if (!resp.ok) {
+      var errTxt = await resp.text().catch(function () { return ""; });
+      throw new Error("HTTP " + resp.status + (errTxt ? " (" + errTxt.slice(0, 120) + ")" : ""));
+    }
+    setAuthStatus("Облачный бэкап сохранён ✅ (заказов: " + S.o.length + ", расходов: " + S.exp.length + ")");
+  } catch (err) {
+    setAuthStatus("Ошибка облачного бэкапа: " + (err && err.message || err));
+  } finally {
+    cloudBackupBusy = false;
+  }
+}
+
+async function restoreFromCloud() {
+  if (cloudBackupBusy) return;
+  if (!hasSupabaseConfig()) {
+    setAuthStatus("Ключи Supabase не подставлены в сборку.");
+    return;
+  }
+  var token = getUserBearerToken();
+  if (!token || !(S.auth && S.auth.userId)) {
+    setAuthStatus("Сначала войдите по e-mail и паролю, чтобы восстановить бэкап.");
+    return;
+  }
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    setAuthStatus("Нет сети — восстановление из облака недоступно.");
+    return;
+  }
+
+  cloudBackupBusy = true;
+  setAuthStatus("Загружаю бэкап из облака…");
+  var baseUrl = cleanSupabaseUrl();
+  var url = baseUrl + "/rest/v1/user_backups?user_id=eq." + encodeURIComponent(S.auth.userId) + "&select=payload,updated_at&limit=1";
+
+  try {
+    var resp = await fetch(url, {
+      headers: {
+        "apikey": SUPABASE_PUBLISHABLE_KEY,
+        "Authorization": "Bearer " + token
+      },
+      cache: "no-store"
+    });
+    if (resp.status === 401 && await refreshUserSessionIfNeeded()) {
+      token = getUserBearerToken();
+      url = baseUrl + "/rest/v1/user_backups?user_id=eq." + encodeURIComponent(S.auth.userId) + "&select=payload,updated_at&limit=1";
+      resp = await fetch(url, {
+        headers: {
+          "apikey": SUPABASE_PUBLISHABLE_KEY,
+          "Authorization": "Bearer " + token
+        },
+        cache: "no-store"
+      });
+    }
+    if (!resp.ok) {
+      var errTxt = await resp.text().catch(function () { return ""; });
+      throw new Error("HTTP " + resp.status + (errTxt ? " (" + errTxt.slice(0, 120) + ")" : ""));
+    }
+    var rows = await resp.json().catch(function () { return []; });
+    if (!Array.isArray(rows) || !rows.length || !rows[0].payload) {
+      setAuthStatus("В облаке пока нет сохранённого бэкапа для этого аккаунта.");
+      return;
+    }
+    var d = rows[0].payload;
+    if (d.set && typeof d.set === "object") {
+      S.set = Object.assign({}, S.set, d.set);
+    }
+    if (!S.ss && d.ss) {
+      S.ss = d.ss;
+    }
+    if (typeof d.historyExported === "boolean" && d.historyExported) {
+      S.historyExported = true;
+    }
+    var addedOrders = Array.isArray(d.o) ? mergeOrdersFromList(d.o) : 0;
+    var addedExp = Array.isArray(d.exp) ? mergeExpensesFromList(d.exp) : 0;
+    save();
+    render();
+    setAuthStatus("Восстановлено из облака ✅ (новых заказов: " + addedOrders + ", расходов: " + addedExp + ")");
+  } catch (err) {
+    setAuthStatus("Ошибка восстановления: " + (err && err.message || err));
+  } finally {
+    cloudBackupBusy = false;
+  }
+}
+
 function applyAuthSession(sessionData, providerLabel) {
   if (!sessionData) return;
   var user = sessionData.user || {};
@@ -506,15 +687,17 @@ function signOutAccount() {
 
 function authCard() {
   var warnHtml = '<div class="mu" style="margin-bottom:8px;line-height:1.4">'
-    + 'Вход необязателен: без аккаунта приложение работает оффлайн, но при потере или смене телефона без JSON-бэкапа локальная история может пропасть. При входе ваши заказы и ID контрибьютора сохраняются в связке с аккаунтом.'
+    + 'Вход необязателен: без аккаунта приложение работает оффлайн, но при смене телефона без бэкапа история не перенесётся. При входе можно сохранять и восстанавливать заказы, расходы и настройки в облаке.'
     + '</div>';
 
   if (S.auth && (S.auth.email || S.auth.userId)) {
     var who = esc(S.auth.email || ("ID: " + String(S.auth.userId).slice(0, 8) + "…"));
     var prov = esc(String(S.auth.provider || "account").toUpperCase());
-    return '<div class="c"><h2>Аккаунт (по желанию)</h2>'
+    return '<div class="c"><h2>Аккаунт и облачный бэкап</h2>'
       + '<div class="r"><span>Статус</span><span class="ok">Вошёл (' + prov + ')</span></div>'
       + '<div class="r"><span>Профиль</span><span>' + who + '</span></div>'
+      + '<div class="g2" style="margin-top:8px"><button class="b s" style="margin:0" onclick="backupToCloud()">☁️ Сохранить в облако</button>'
+      + '<button class="b s" style="margin:0" onclick="restoreFromCloud()">📥 Восстановить</button></div>'
       + '<div id="authSt" class="mu" style="margin-top:6px">' + esc(authMsg || "Данные защищены аккаунтом") + '</div>'
       + '<button class="b s" onclick="signOutAccount()">Выйти из аккаунта</button></div>';
   }
@@ -1377,23 +1560,9 @@ function impJson(file) {
       if (!d || typeof d !== "object") throw new Error("некорректный JSON");
       if (d.set && typeof d.set === "object") S.set = Object.assign({}, S.set, d.set);
       if (Array.isArray(d.exp)) {
-        d.exp.forEach(function (exItem) {
-          if (!exItem || !(Number(exItem.amount) > 0) || !exItem.t) return;
-          if (!S.exp.some(function (cur) { return cur.id && exItem.id && cur.id === exItem.id; })) {
-            S.exp.push(exItem);
-          }
-        });
+        mergeExpensesFromList(d.exp);
       }
-      var added = 0;
-      if (Array.isArray(d.o)) {
-        d.o.forEach(function (x) {
-          if (!x || !(Number(x.sum) > 0) || !x.t) return;
-          if (!S.o.some(function (cur) { return (x.id && cur.id === x.id) || (Math.abs(cur.t - x.t) < 60000 && Math.abs(Number(x.sum) - Number(cur.sum)) < 0.5); })) {
-            S.o.push(x); added++;
-          }
-        });
-        S.o.sort(function (a, b) { return a.t - b.t; });
-      }
+      var added = Array.isArray(d.o) ? mergeOrdersFromList(d.o) : 0;
       save(); render();
       var im = $("im"); if (im) im.textContent = "Бэкап импортирован (новых заказов: " + added + ")";
     } catch (err) {
