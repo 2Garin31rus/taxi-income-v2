@@ -25,6 +25,7 @@ S.exp = Array.isArray(S.exp) ? S.exp : [];
 S.ss = S.ss || null;
 S.syncQueue = Array.isArray(S.syncQueue) ? S.syncQueue : [];
 S.contributorHash = S.contributorHash || ("contrib_" + Math.random().toString(36).slice(2) + "_" + Date.now().toString(36));
+S.historyExported = !!S.historyExported;
 
 var TX = null;
 function resolveTaxiPlugin() {
@@ -43,14 +44,15 @@ function persistNativeDb() {
   if (!TX || typeof TX.saveDb !== "function") return;
   try {
     var payload = JSON.stringify({
-      v: 7,
+      v: 8,
       savedAt: Date.now(),
       set: S.set,
       o: S.o,
       exp: S.exp,
       ss: S.ss || null,
       syncQueue: S.syncQueue,
-      contributorHash: S.contributorHash
+      contributorHash: S.contributorHash,
+      historyExported: !!S.historyExported
     });
     TX.saveDb({ json: payload });
   } catch (e) {}
@@ -107,6 +109,10 @@ function hydrateFromNativeDb() {
       }
       if (d.contributorHash && S.contributorHash.indexOf("contrib_") === 0) {
         S.contributorHash = d.contributorHash;
+        changed = true;
+      }
+      if (typeof d.historyExported === "boolean" && !S.historyExported && d.historyExported) {
+        S.historyExported = true;
         changed = true;
       }
       if (Array.isArray(d.o) && d.o.length) {
@@ -271,7 +277,7 @@ function makeOrderUid(o) {
 }
 
 function enqueueMarketOrder(o) {
-  if (!o || !(Number(o.sum) > 0)) return;
+  if (!o || !(Number(o.sum) >= 50) || o.pre) return;
   var dt = new Date(Number(o.t) || Date.now());
   var payload = {
     contributor_hash: S.contributorHash,
@@ -318,33 +324,39 @@ async function flushMarketQueue() {
     return;
   }
 
-  var batch = S.syncQueue.slice(0, 25);
-  var endpoint = baseUrl + "/rest/v1/market_orders?on_conflict=contributor_hash,client_order_uid";
-  try {
-    var resp = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "apikey": SUPABASE_PUBLISHABLE_KEY,
-        "Authorization": "Bearer " + SUPABASE_PUBLISHABLE_KEY,
-        "Prefer": "resolution=ignore-duplicates,return=minimal"
-      },
-      body: JSON.stringify(batch)
-    });
-    if (!resp.ok) {
-      var errTxt = await resp.text().catch(function () { return ""; });
-      throw new Error("HTTP " + resp.status + (errTxt ? " (" + errTxt.slice(0, 140) + ")" : ""));
+  var totalSent = 0;
+  while (S.syncQueue.length > 0) {
+    var batch = S.syncQueue.slice(0, 25);
+    var endpoint = baseUrl + "/rest/v1/market_orders?on_conflict=contributor_hash,client_order_uid";
+    try {
+      var resp = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "apikey": SUPABASE_PUBLISHABLE_KEY,
+          "Authorization": "Bearer " + SUPABASE_PUBLISHABLE_KEY,
+          "Prefer": "resolution=ignore-duplicates,return=minimal"
+        },
+        body: JSON.stringify(batch)
+      });
+      if (!resp.ok) {
+        var errTxt = await resp.text().catch(function () { return ""; });
+        throw new Error("HTTP " + resp.status + (errTxt ? " (" + errTxt.slice(0, 140) + ")" : ""));
+      }
+      var sentUids = {};
+      batch.forEach(function (x) { sentUids[x.client_order_uid] = 1; });
+      S.syncQueue = S.syncQueue.filter(function (x) { return !sentUids[x.client_order_uid]; });
+      totalSent += batch.length;
+      try { localStorage.setItem(K, JSON.stringify(S)); } catch (e) {}
+      persistNativeDb();
+    } catch (e) {
+      setSyncUiStatus("Офлайн / пауза отправки (" + (e && e.message || e) + "). В очереди: " + S.syncQueue.length);
+      return;
     }
-    var sentUids = {};
-    batch.forEach(function (x) { sentUids[x.client_order_uid] = 1; });
-    S.syncQueue = S.syncQueue.filter(function (x) { return !sentUids[x.client_order_uid]; });
-    try { localStorage.setItem(K, JSON.stringify(S)); } catch (e) {}
-    persistNativeDb();
-    setSyncUiStatus("Синхронизировано с market_orders (" + batch.length + "). В очереди: " + S.syncQueue.length);
-    await fetchMarketStats();
-  } catch (e) {
-    setSyncUiStatus("Офлайн / пауза отправки (" + (e && e.message || e) + "). В очереди: " + S.syncQueue.length);
   }
+
+  setSyncUiStatus("Синхронизировано с market_orders (отправлено пачек/записей: " + totalSent + "). В очереди: 0");
+  await fetchMarketStats();
 }
 
 async function fetchMarketStats() {
@@ -373,17 +385,52 @@ async function syncNowForce() {
     setSyncUiStatus("Ключи Supabase не подставлены в сборку (в очереди: " + S.syncQueue.length + ").");
     return;
   }
-  if (!S.syncQueue.length && Array.isArray(S.o) && S.o.length) {
-    S.o.forEach(function (ord) {
-      enqueueMarketOrder(ord);
-    });
-  }
   setSyncUiStatus("Синхронизирую… (в очереди: " + S.syncQueue.length + ")");
   await flushMarketQueue();
   await fetchMarketStats();
   if (S.syncQueue.length === 0 && !marketStatsCache.length && syncStatusMsg.indexOf("Офлайн") === -1) {
-    setSyncUiStatus("Заказы отправлены (или очередь пуста), но market_stats пока вернул 0 строк.");
+    setSyncUiStatus("Очередь пуста, но market_stats пока вернул 0 строк.");
   }
+}
+
+function getEligibleHistoryCount() {
+  return (S.o || []).filter(function (o) {
+    return o && !o.pre && Number(o.sum) >= 50 && o.t;
+  }).length;
+}
+
+async function exportOldOrdersOnce() {
+  if (!hasSupabaseConfig()) {
+    setSyncUiStatus("Ключи Supabase не подставлены в сборку.");
+    return;
+  }
+  var eligible = (S.o || []).filter(function (o) {
+    return o && !o.pre && Number(o.sum) >= 50 && o.t;
+  });
+  if (!eligible.length) {
+    setSyncUiStatus("В локальной базе нет прошлых заказов для выгрузки.");
+    return;
+  }
+  if (S.historyExported) {
+    var okRepeat = confirm("Архив прошлых заказов (" + eligible.length + " шт.) уже выгружался ранее. Выгрузить ещё раз (дубликаты база проигнорирует)?");
+    if (!okRepeat) return;
+  } else {
+    var okFirst = confirm("Выгрузить в общую базу старые заказы (" + eligible.length + " шт.) один раз, чтобы обучить модель цен?");
+    if (!okFirst) return;
+  }
+
+  var beforeQ = S.syncQueue.length;
+  eligible.forEach(function (ord) {
+    enqueueMarketOrder(ord);
+  });
+  S.historyExported = true;
+  try { localStorage.setItem(K, JSON.stringify(S)); } catch (e) {}
+  persistNativeDb();
+
+  var addedToQ = S.syncQueue.length - beforeQ;
+  setSyncUiStatus("Поставлено из архива: " + addedToQ + " (всего в очереди: " + S.syncQueue.length + "). Отправляю…");
+  await flushMarketQueue();
+  render();
 }
 
 function setUpdMsg(msg) {
@@ -578,6 +625,7 @@ function rateLine(d) {
 
 function vBase() {
   var h = buildPriceHistory();
+  var oldCount = getEligibleHistoryCount();
   var localHtml = !h.length
     ? '<div class="c mu">База заказов пока пуста. Завершённые заказы с экрана Яндекса будут накапливаться здесь и повышать точность оценки цены нового заказа.</div>'
     : (function () {
@@ -603,10 +651,16 @@ function vBase() {
       }).join("")
     : '<div class="mu" style="margin-top:6px">Данных в market_stats пока нет или идёт ожидание сети.</div>';
 
+  var oldBtnLabel = S.historyExported
+    ? ("Архив прошлых заказов выгружен (" + oldCount + " зак.) — выгрузить ещё раз")
+    : ("Выгрузить старые заказы в базу 1 раз (" + oldCount + " зак.)");
+
   var cloudHtml = '<div class="c"><h2>Облачная синхронизация (Supabase)</h2>'
     + '<div id="sbSyncSt" class="mu" style="margin-bottom:6px">' + esc(syncStatusMsg || ("В очереди: " + S.syncQueue.length + " · " + (hasSupabaseConfig() ? "ключи подключены" : "ключи не заданы"))) + '</div>'
     + mRowsHtml
-    + '<button class="b s" onclick="syncNowForce()">Синхронизировать сейчас</button></div>';
+    + '<button class="b s" onclick="syncNowForce()">Синхронизировать очередь сейчас</button>'
+    + (oldCount > 0 ? '<button class="b s" onclick="exportOldOrdersOnce()">' + esc(oldBtnLabel) + '</button>' : '')
+    + '</div>';
 
   return localHtml + cloudHtml;
 }
@@ -1016,7 +1070,7 @@ function copyJsonBackup() {
 }
 
 function expJson() {
-  var raw = JSON.stringify({ v: 7, exportedAt: Date.now(), set: S.set, o: S.o, exp: S.exp, syncQueue: S.syncQueue, contributorHash: S.contributorHash }, null, 2);
+  var raw = JSON.stringify({ v: 8, exportedAt: Date.now(), set: S.set, o: S.o, exp: S.exp, syncQueue: S.syncQueue, contributorHash: S.contributorHash, historyExported: !!S.historyExported }, null, 2);
   var e = $("im");
   var fname = "taxi-backup-" + day(Date.now()) + ".json";
   if (!TX) TX = resolveTaxiPlugin();
@@ -1118,7 +1172,7 @@ function vSet() {
     ["perMin", "Цена за мин, ₽"]
   ];
   return '<div class="c"><h2>Настройки и оценка цены</h2><div class="g2">' + F.map(function (x) { return '<label>' + x[1] + '<input type="number" step="any" inputmode="decimal" value="' + S.set[x[0]] + '" oninput="st(\'' + x[0] + '\',this.value)"></label>'; }).join("") + '</div></div>'
-    + ovCard() + updCard() + '<button class="b s" onclick="if(confirm(\'Удалить все заказы?\')){S.o=[];S.exp=[];S.syncQueue=[];save();render()}">Удалить все заказы</button>';
+    + ovCard() + updCard() + '<button class="b s" onclick="if(confirm(\'Удалить все заказы?\')){S.o=[];S.exp=[];S.syncQueue=[];S.historyExported=false;save();render()}">Удалить все заказы</button>';
 }
 function st(k, v) { var x = parseFloat(String(v).replace(",", ".")); S.set[k] = isFinite(x) ? x : 0; save(); }
 
