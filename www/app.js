@@ -279,13 +279,18 @@ function makeOrderUid(o) {
 function enqueueMarketOrder(o) {
   if (!o || !(Number(o.sum) >= 50) || o.pre) return;
   var dt = new Date(Number(o.t) || Date.now());
+  var rawMin = Number(o.min);
+  var kmVal = Number(o.km) || 0;
+  var durMin = rawMin > 0 ? Math.round(rawMin) : Math.max(1, Math.round(kmVal * 2.5) || 1);
+  if (durMin > 1440) durMin = 1440;
+
   var payload = {
     contributor_hash: S.contributorHash,
     client_order_uid: makeOrderUid(o),
     city: (S.set && S.set.city) ? String(S.set.city) : "Краснодар",
     tariff: o.tariff ? String(o.tariff) : "базовый",
-    distance_km: Number(o.km) || 0,
-    duration_min: Math.round(Number(o.min) || 0),
+    distance_km: kmVal,
+    duration_min: durMin,
     gross_price: Number(o.sum) || 0,
     surge: Number(o.surge) || 1,
     order_hour: dt.getHours(),
@@ -355,7 +360,7 @@ async function flushMarketQueue() {
     }
   }
 
-  setSyncUiStatus("Синхронизировано с market_orders (отправлено пачек/записей: " + totalSent + "). В очереди: 0");
+  setSyncUiStatus("Синхронизировано с market_orders (отправлено записей: " + totalSent + "). В очереди: 0");
   await fetchMarketStats();
 }
 
