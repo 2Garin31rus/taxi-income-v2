@@ -6,17 +6,25 @@ var CUR_VER_NAME = "__VERSION_NAME__";
 var IS_PRIVATE = "__IS_PRIVATE__" === "true";
 var UPDATE_TOKEN = "__UPDATE_TOKEN__";
 var UPDATE_MANIFEST_URL = "__UPDATE_MANIFEST_URL__";
+var SUPABASE_URL = "__SUPABASE_URL__";
+var SUPABASE_PUBLISHABLE_KEY = "__SUPABASE_PUBLISHABLE_KEY__";
+var VK_APP_ID = "__VK_APP_ID__";
+
+var syncStatusMsg = "";
+var marketStatsCache = [];
 
 try { S = JSON.parse(localStorage.getItem(K)); } catch (e) {}
 S = S || {};
 S.set = Object.assign({
   com: 10, tax: 4, cons: 8, fuel: 60, rent: 0, wear: 3,
   goal: 5000, norm: 700, low: 550, maxidle: 120, overlay: true,
-  baseFare: 120, perKm: 22, perMin: 8
+  baseFare: 120, perKm: 22, perMin: 8, city: "Краснодар"
 }, S.set || {});
 S.o = Array.isArray(S.o) ? S.o : [];
 S.exp = Array.isArray(S.exp) ? S.exp : [];
 S.ss = S.ss || null;
+S.syncQueue = Array.isArray(S.syncQueue) ? S.syncQueue : [];
+S.contributorHash = S.contributorHash || ("contrib_" + Math.random().toString(36).slice(2) + "_" + Date.now().toString(36));
 
 var TX = null;
 function resolveTaxiPlugin() {
@@ -34,7 +42,16 @@ function persistNativeDb() {
   if (!TX) TX = resolveTaxiPlugin();
   if (!TX || typeof TX.saveDb !== "function") return;
   try {
-    var payload = JSON.stringify({ v: 5, savedAt: Date.now(), set: S.set, o: S.o, exp: S.exp, ss: S.ss || null });
+    var payload = JSON.stringify({
+      v: 6,
+      savedAt: Date.now(),
+      set: S.set,
+      o: S.o,
+      exp: S.exp,
+      ss: S.ss || null,
+      syncQueue: S.syncQueue,
+      contributorHash: S.contributorHash
+    });
     TX.saveDb({ json: payload });
   } catch (e) {}
 }
@@ -43,6 +60,9 @@ function save() {
   try { localStorage.setItem(K, JSON.stringify(S)); } catch (e) {}
   persistNativeDb();
   pushCfg();
+  if (S.syncQueue.length && hasSupabaseConfig()) {
+    flushMarketQueue();
+  }
 }
 
 function mergeOrdersFromList(list) {
@@ -79,6 +99,14 @@ function hydrateFromNativeDb() {
       if (!S.ss && d.ss) { S.ss = d.ss; changed = true; }
       if ((!S.exp || !S.exp.length) && Array.isArray(d.exp) && d.exp.length) {
         S.exp = d.exp.slice();
+        changed = true;
+      }
+      if ((!S.syncQueue || !S.syncQueue.length) && Array.isArray(d.syncQueue) && d.syncQueue.length) {
+        S.syncQueue = d.syncQueue.slice();
+        changed = true;
+      }
+      if (d.contributorHash && S.contributorHash.indexOf("contrib_") === 0) {
+        S.contributorHash = d.contributorHash;
         changed = true;
       }
       if (Array.isArray(d.o) && d.o.length) {
@@ -222,6 +250,114 @@ function pushCfg() {
   if (TX) try { TX.saveConfig({ json: cfgJson() }); } catch (e) {}
 }
 
+function hasSupabaseConfig() {
+  return !!(
+    SUPABASE_URL && SUPABASE_URL.indexOf("__") !== 0 &&
+    SUPABASE_PUBLISHABLE_KEY && SUPABASE_PUBLISHABLE_KEY.indexOf("__") !== 0
+  );
+}
+
+function makeOrderUid(o) {
+  if (o && o.id) return String(o.id);
+  return "ord_" + String(o.t || Date.now()) + "_" + String(Math.round((Number(o.sum) || 0) * 100));
+}
+
+function enqueueMarketOrder(o) {
+  if (!o || !(Number(o.sum) > 0)) return;
+  var dt = new Date(Number(o.t) || Date.now());
+  var payload = {
+    contributor_hash: S.contributorHash,
+    client_order_uid: makeOrderUid(o),
+    city: (S.set && S.set.city) ? String(S.set.city) : "Краснодар",
+    tariff: o.tariff ? String(o.tariff) : "базовый",
+    distance_km: Number(o.km) || 0,
+    duration_min: Math.round(Number(o.min) || 0),
+    gross_price: Number(o.sum) || 0,
+    surge: Number(o.surge) || 1,
+    order_hour: dt.getHours(),
+    day_of_week: dt.getDay(),
+    created_at: dt.toISOString()
+  };
+  var exists = S.syncQueue.some(function (item) {
+    return item && item.client_order_uid === payload.client_order_uid;
+  });
+  if (!exists) {
+    S.syncQueue.push(payload);
+    try { localStorage.setItem(K, JSON.stringify(S)); } catch (e) {}
+    persistNativeDb();
+  }
+}
+
+function setSyncUiStatus(txt) {
+  syncStatusMsg = txt;
+  var el = $("sbSyncSt");
+  if (el) el.textContent = txt;
+}
+
+async function flushMarketQueue() {
+  if (!hasSupabaseConfig()) {
+    setSyncUiStatus("Ключи Supabase ещё не подставлены в сборку (в очереди: " + S.syncQueue.length + ").");
+    return;
+  }
+  if (!S.syncQueue.length) {
+    setSyncUiStatus("Очередь пуста — все заказы синхронизированы.");
+    await fetchMarketStats();
+    return;
+  }
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    setSyncUiStatus("Нет сети — в очереди на отправку: " + S.syncQueue.length);
+    return;
+  }
+
+  var batch = S.syncQueue.slice(0, 25);
+  var endpoint = SUPABASE_URL.replace(/\/+$/, "") + "/rest/v1/market_orders?on_conflict=client_order_uid";
+  try {
+    var resp = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "apikey": SUPABASE_PUBLISHABLE_KEY,
+        "Authorization": "Bearer " + SUPABASE_PUBLISHABLE_KEY,
+        "Prefer": "resolution=merge-duplicates,return=minimal"
+      },
+      body: JSON.stringify(batch)
+    });
+    if (!resp.ok) {
+      var errTxt = await resp.text().catch(function () { return ""; });
+      throw new Error("HTTP " + resp.status + (errTxt ? " (" + errTxt.slice(0, 120) + ")" : ""));
+    }
+    var sentUids = {};
+    batch.forEach(function (x) { sentUids[x.client_order_uid] = 1; });
+    S.syncQueue = S.syncQueue.filter(function (x) { return !sentUids[x.client_order_uid]; });
+    try { localStorage.setItem(K, JSON.stringify(S)); } catch (e) {}
+    persistNativeDb();
+    setSyncUiStatus("Отправлено в market_orders: " + batch.length + ". В очереди: " + S.syncQueue.length);
+    await fetchMarketStats();
+  } catch (e) {
+    setSyncUiStatus("Офлайн / пауза отправки (" + (e && e.message || e) + "). В очереди: " + S.syncQueue.length);
+  }
+}
+
+async function fetchMarketStats() {
+  if (!hasSupabaseConfig()) return;
+  var url = SUPABASE_URL.replace(/\/+$/, "") + "/rest/v1/market_stats?select=city,tariff,order_hour,sample_count,avg_rub_per_km,avg_rub_per_min,avg_price&limit=50";
+  try {
+    var resp = await fetch(url, {
+      headers: {
+        "apikey": SUPABASE_PUBLISHABLE_KEY,
+        "Authorization": "Bearer " + SUPABASE_PUBLISHABLE_KEY
+      },
+      cache: "no-store"
+    });
+    if (!resp.ok) return;
+    var rows = await resp.json();
+    if (Array.isArray(rows)) {
+      marketStatsCache = rows;
+      if (tab === 2) render();
+    }
+  } catch (e) {}
+}
+
 function setUpdMsg(msg) {
   updStatus = msg;
   var el = $("updSt");
@@ -356,8 +492,12 @@ document.addEventListener("visibilitychange", function () {
   if (!document.hidden) {
     hydrateFromNativeDb();
     importDumps(false);
+    flushMarketQueue();
     setTimeout(function () { checkAndUpdate(true); }, 1500);
   }
+});
+window.addEventListener("online", function () {
+  flushMarketQueue();
 });
 setInterval(function () {
   if (!document.hidden) {
@@ -410,19 +550,37 @@ function rateLine(d) {
 
 function vBase() {
   var h = buildPriceHistory();
-  if (!h.length) return '<div class="c mu">База заказов пока пуста. Завершённые заказы с экрана Яндекса будут накапливаться здесь и повышать точность оценки цены нового заказа.</div>';
-  var avg = Math.round(h.reduce(function (acc, x) { return acc + x.sum; }, 0) / h.length);
-  var byTf = {};
-  h.forEach(function (x) {
-    var tf = x.tariff || "без тарифа";
-    var a = byTf[tf] || (byTf[tf] = { n: 0, sum: 0 });
-    a.n++; a.sum += x.sum;
-  });
-  var tfRows = Object.keys(byTf).map(function (k) {
-    return row(esc(k) + ' <span class="mu">' + byTf[k].n + ' зак.</span>', '~' + Math.round(byTf[k].sum / byTf[k].n) + ' ₽');
-  }).join("");
-  return '<div class="c"><h2>База цен по заказам</h2>' + row("Всего заказов в базе", h.length) + ' ' + row("Средняя цена заказа", "~" + avg + " ₽") + '</div>'
-    + '<div class="c"><h2>Средняя цена по тарифам</h2>' + tfRows + '</div>';
+  var localHtml = !h.length
+    ? '<div class="c mu">База заказов пока пуста. Завершённые заказы с экрана Яндекса будут накапливаться здесь и повышать точность оценки цены нового заказа.</div>'
+    : (function () {
+        var avg = Math.round(h.reduce(function (acc, x) { return acc + x.sum; }, 0) / h.length);
+        var byTf = {};
+        h.forEach(function (x) {
+          var tf = x.tariff || "без тарифа";
+          var a = byTf[tf] || (byTf[tf] = { n: 0, sum: 0 });
+          a.n++; a.sum += x.sum;
+        });
+        var tfRows = Object.keys(byTf).map(function (k) {
+          return row(esc(k) + ' <span class="mu">' + byTf[k].n + ' зак.</span>', '~' + Math.round(byTf[k].sum / byTf[k].n) + ' ₽');
+        }).join("");
+        return '<div class="c"><h2>База цен по заказам</h2>' + row("Всего заказов в базе", h.length) + ' ' + row("Средняя цена заказа", "~" + avg + " ₽") + '</div>'
+          + '<div class="c"><h2>Средняя цена по тарифам</h2>' + tfRows + '</div>';
+      })();
+
+  var mRowsHtml = marketStatsCache.length
+    ? marketStatsCache.slice(0, 15).map(function (r) {
+        var label = esc((r.city || "Город") + " · " + (r.tariff || "тариф") + (r.order_hour != null ? " (" + r.order_hour + "ч)" : ""));
+        var val = "~" + Math.round(Number(r.avg_price) || 0) + " ₽ · " + (Number(r.avg_rub_per_km) || 0).toFixed(1) + " ₽/км";
+        return row(label + ' <span class="mu">' + (Number(r.sample_count) || 0) + ' зак.</span>', val);
+      }).join("")
+    : '<div class="mu" style="margin-top:6px">Данных в market_stats пока нет или идёт ожидание сети.</div>';
+
+  var cloudHtml = '<div class="c"><h2>Облачная синхронизация (Supabase)</h2>'
+    + '<div id="sbSyncSt" class="mu" style="margin-bottom:6px">' + esc(syncStatusMsg || ("В очереди: " + S.syncQueue.length + " · " + (hasSupabaseConfig() ? "ключи подключены" : "ключи не заданы"))) + '</div>'
+    + mRowsHtml
+    + '<button class="b s" onclick="flushMarketQueue()">Синхронизировать сейчас</button></div>';
+
+  return localHtml + cloudHtml;
 }
 
 function bk(title, fn) {
@@ -559,6 +717,7 @@ function findMatchingOrderIdx(n) {
 
 function batchAdd(gs, q, totalInQ, junkCount) {
   var ad = 0, upd = 0, sk = 0, pr = 0;
+  var newlyAdded = [];
   gs.forEach(function (raw) {
     if (raw && raw._junk) { sk++; return; }
     var o = finalizeParsed(Object.assign({}, raw));
@@ -589,11 +748,14 @@ function batchAdd(gs, q, totalInQ, junkCount) {
       return;
     }
     if (!(Number(n.sum) >= 50)) { sk++; return; }
-    S.o.push(n); ad++;
+    S.o.push(n);
+    newlyAdded.push(n);
+    ad++;
   });
   lastScreenStatus = "С экрана (" + (totalInQ || gs.length) + "): добавлено " + ad + ", дополнено " + upd + (pr ? ", в пути " + pr : "") + ((sk + (junkCount || 0)) > 0 ? ", пропущено " + (sk + (junkCount || 0)) : "");
   var sc = $("sc"); if (sc) sc.textContent = lastScreenStatus;
   if (q && !ad && !upd) return;
+  newlyAdded.forEach(function (item) { enqueueMarketOrder(item); });
   S.o.sort(function (a, b) { return a.t - b.t; }); save(); render();
   sc = $("sc"); if (sc) sc.textContent = lastScreenStatus;
 }
@@ -629,7 +791,7 @@ function toggleBox(which) {
   if (which === "man") manOpen = !manOpen;
   render();
 }
-function go(i) { tab = i; pend = -1; render(); }
+function go(i) { tab = i; pend = -1; render(); if (i === 2) fetchMarketStats(); }
 
 function vShift() {
   var ds = day(Date.now());
@@ -733,10 +895,13 @@ function add() {
   var existingIdx = findMatchingOrderIdx(o);
   if (existingIdx >= 0) {
     mergeRich(S.o[existingIdx], o);
+    enqueueMarketOrder(S.o[existingIdx]);
     meta = null; S.o.sort(function (a, b) { return a.t - b.t; }); save(); render();
     return;
   }
-  S.o.push(o); S.o.sort(function (a, b) { return a.t - b.t; }); meta = null; save(); render();
+  S.o.push(o);
+  enqueueMarketOrder(o);
+  S.o.sort(function (a, b) { return a.t - b.t; }); meta = null; save(); render();
 }
 
 function compactRoute(from, to) {
@@ -823,7 +988,7 @@ function copyJsonBackup() {
 }
 
 function expJson() {
-  var raw = JSON.stringify({ v: 5, exportedAt: Date.now(), set: S.set, o: S.o, exp: S.exp }, null, 2);
+  var raw = JSON.stringify({ v: 6, exportedAt: Date.now(), set: S.set, o: S.o, exp: S.exp, syncQueue: S.syncQueue, contributorHash: S.contributorHash }, null, 2);
   var e = $("im");
   var fname = "taxi-backup-" + day(Date.now()) + ".json";
   if (!TX) TX = resolveTaxiPlugin();
@@ -925,7 +1090,7 @@ function vSet() {
     ["perMin", "Цена за мин, ₽"]
   ];
   return '<div class="c"><h2>Настройки и оценка цены</h2><div class="g2">' + F.map(function (x) { return '<label>' + x[1] + '<input type="number" step="any" inputmode="decimal" value="' + S.set[x[0]] + '" oninput="st(\'' + x[0] + '\',this.value)"></label>'; }).join("") + '</div></div>'
-    + ovCard() + updCard() + '<button class="b s" onclick="if(confirm(\'Удалить все заказы?\')){S.o=[];S.exp=[];save();render()}">Удалить все заказы</button>';
+    + ovCard() + updCard() + '<button class="b s" onclick="if(confirm(\'Удалить все заказы?\')){S.o=[];S.exp=[];S.syncQueue=[];save();render()}">Удалить все заказы</button>';
 }
 function st(k, v) { var x = parseFloat(String(v).replace(",", ".")); S.set[k] = isFinite(x) ? x : 0; save(); }
 
@@ -940,5 +1105,6 @@ function st(k, v) { var x = parseFloat(String(v).replace(",", ".")); S.set[k] = 
 render();
 hydrateFromNativeDb().then(function () {
   importDumps(false);
+  flushMarketQueue();
   setTimeout(function () { checkAndUpdate(true); }, 1500);
 });
