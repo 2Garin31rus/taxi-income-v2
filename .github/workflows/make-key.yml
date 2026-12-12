@@ -1,0 +1,24 @@
+name: Make Keystore
+
+on:
+  workflow_dispatch:
+
+jobs:
+  keygen:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate keystore and print base64
+        run: |
+          keytool -genkeypair -v \
+            -keystore taxi-release.jks \
+            -alias taxi \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass taxi123456 \
+            -keypass taxi123456 \
+            -dname "CN=TaxiIncome, OU=App, O=Taxi, L=City, S=State, C=RU"
+          echo "=== СКОПИРУЙ ВСЁ ЧТО НИЖЕ ДО КОНЦА ==="
+          base64 -w 0 taxi-release.jks
+          echo ""
+          echo "=== КОНЕЦ ==="
