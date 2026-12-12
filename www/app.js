@@ -319,7 +319,7 @@ async function flushMarketQueue() {
   }
 
   var batch = S.syncQueue.slice(0, 25);
-  var endpoint = baseUrl + "/rest/v1/market_orders";
+  var endpoint = baseUrl + "/rest/v1/market_orders?on_conflict=contributor_hash,client_order_uid";
   try {
     var resp = await fetch(endpoint, {
       method: "POST",
@@ -327,7 +327,7 @@ async function flushMarketQueue() {
         "Content-Type": "application/json",
         "apikey": SUPABASE_PUBLISHABLE_KEY,
         "Authorization": "Bearer " + SUPABASE_PUBLISHABLE_KEY,
-        "Prefer": "return=minimal"
+        "Prefer": "resolution=ignore-duplicates,return=minimal"
       },
       body: JSON.stringify(batch)
     });
@@ -340,7 +340,7 @@ async function flushMarketQueue() {
     S.syncQueue = S.syncQueue.filter(function (x) { return !sentUids[x.client_order_uid]; });
     try { localStorage.setItem(K, JSON.stringify(S)); } catch (e) {}
     persistNativeDb();
-    setSyncUiStatus("Отправлено в market_orders: " + batch.length + ". В очереди: " + S.syncQueue.length);
+    setSyncUiStatus("Синхронизировано с market_orders (" + batch.length + "). В очереди: " + S.syncQueue.length);
     await fetchMarketStats();
   } catch (e) {
     setSyncUiStatus("Офлайн / пауза отправки (" + (e && e.message || e) + "). В очереди: " + S.syncQueue.length);
