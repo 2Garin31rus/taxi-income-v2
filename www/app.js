@@ -276,13 +276,14 @@ function makeOrderUid(o) {
   return "ord_" + String(o.t || Date.now()) + "_" + String(Math.round((Number(o.sum) || 0) * 100));
 }
 
-function enqueueMarketOrder(o) {
+function enqueueMarketOrder(o, overwrite) {
   if (!o || !(Number(o.sum) >= 50) || o.pre) return;
   var dt = new Date(Number(o.t) || Date.now());
   var rawMin = Number(o.min);
   var kmVal = Number(o.km) || 0;
   var durMin = rawMin > 0 ? Math.round(rawMin) : Math.max(1, Math.round(kmVal * 2.5) || 1);
-  if (durMin > 1440) durMin = 1440;
+  if (durMin < 1) durMin = 1;
+  if (durMin > 480) durMin = 480;
 
   var payload = {
     contributor_hash: S.contributorHash,
@@ -297,14 +298,18 @@ function enqueueMarketOrder(o) {
     day_of_week: dt.getDay(),
     created_at: dt.toISOString()
   };
-  var exists = S.syncQueue.some(function (item) {
+  var idx = S.syncQueue.findIndex(function (item) {
     return item && item.client_order_uid === payload.client_order_uid;
   });
-  if (!exists) {
+  if (idx === -1) {
     S.syncQueue.push(payload);
-    try { localStorage.setItem(K, JSON.stringify(S)); } catch (e) {}
-    persistNativeDb();
+  } else if (overwrite) {
+    S.syncQueue[idx] = payload;
+  } else {
+    return;
   }
+  try { localStorage.setItem(K, JSON.stringify(S)); } catch (e) {}
+  persistNativeDb();
 }
 
 function setSyncUiStatus(txt) {
@@ -426,7 +431,7 @@ async function exportOldOrdersOnce() {
 
   var beforeQ = S.syncQueue.length;
   eligible.forEach(function (ord) {
-    enqueueMarketOrder(ord);
+    enqueueMarketOrder(ord, true);
   });
   S.historyExported = true;
   try { localStorage.setItem(K, JSON.stringify(S)); } catch (e) {}
