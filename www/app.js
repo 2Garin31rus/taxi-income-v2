@@ -410,7 +410,7 @@ function startVkAuth() {
     return;
   }
   var baseUrl = cleanSupabaseUrl();
-  var vkUrl = baseUrl + "/auth/v1/authorize?provider=vkontakte&redirect_to=" + encodeURIComponent(AUTH_REDIRECT_URL);
+  var vkUrl = baseUrl + "/auth/v1/authorize?provider=custom%3Avk-id&redirect_to=" + encodeURIComponent(AUTH_REDIRECT_URL);
   setAuthStatus("Открываю вход через VK ID…");
   try {
     window.open(vkUrl, "_blank", "noopener,noreferrer");
