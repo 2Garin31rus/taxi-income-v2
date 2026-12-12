@@ -9,9 +9,12 @@ var UPDATE_MANIFEST_URL = "__UPDATE_MANIFEST_URL__";
 var SUPABASE_URL = "__SUPABASE_URL__";
 var SUPABASE_PUBLISHABLE_KEY = "__SUPABASE_PUBLISHABLE_KEY__";
 var VK_APP_ID = "__VK_APP_ID__";
+var AUTH_REDIRECT_URL = "taxi2://auth/callback";
 
 var syncStatusMsg = "";
 var marketStatsCache = [];
+var authMsg = "";
+var authBusy = false;
 
 try { S = JSON.parse(localStorage.getItem(K)); } catch (e) {}
 S = S || {};
@@ -26,6 +29,7 @@ S.ss = S.ss || null;
 S.syncQueue = Array.isArray(S.syncQueue) ? S.syncQueue : [];
 S.contributorHash = S.contributorHash || ("contrib_" + Math.random().toString(36).slice(2) + "_" + Date.now().toString(36));
 S.historyExported = !!S.historyExported;
+S.auth = S.auth && typeof S.auth === "object" ? S.auth : null;
 
 var TX = null;
 function resolveTaxiPlugin() {
@@ -44,7 +48,7 @@ function persistNativeDb() {
   if (!TX || typeof TX.saveDb !== "function") return;
   try {
     var payload = JSON.stringify({
-      v: 8,
+      v: 9,
       savedAt: Date.now(),
       set: S.set,
       o: S.o,
@@ -52,7 +56,8 @@ function persistNativeDb() {
       ss: S.ss || null,
       syncQueue: S.syncQueue,
       contributorHash: S.contributorHash,
-      historyExported: !!S.historyExported
+      historyExported: !!S.historyExported,
+      auth: S.auth || null
     });
     TX.saveDb({ json: payload });
   } catch (e) {}
@@ -113,6 +118,10 @@ function hydrateFromNativeDb() {
       }
       if (typeof d.historyExported === "boolean" && !S.historyExported && d.historyExported) {
         S.historyExported = true;
+        changed = true;
+      }
+      if (!S.auth && d.auth && typeof d.auth === "object") {
+        S.auth = d.auth;
         changed = true;
       }
       if (Array.isArray(d.o) && d.o.length) {
@@ -269,6 +278,179 @@ function hasSupabaseConfig() {
     cleanSupabaseUrl() &&
     SUPABASE_PUBLISHABLE_KEY && SUPABASE_PUBLISHABLE_KEY.indexOf("__") !== 0
   );
+}
+
+function setAuthStatus(txt) {
+  authMsg = txt;
+  var el = $("authSt");
+  if (el) el.textContent = txt;
+}
+
+function applyAuthSession(sessionData, providerLabel) {
+  if (!sessionData) return;
+  var user = sessionData.user || {};
+  S.auth = {
+    provider: providerLabel || (user.app_metadata && user.app_metadata.provider) || "email",
+    userId: user.id || (S.auth && S.auth.userId) || "",
+    email: user.email || (S.auth && S.auth.email) || "",
+    accessToken: sessionData.access_token || "",
+    refreshToken: sessionData.refresh_token || "",
+    linkedContributorHash: S.contributorHash,
+    signedInAt: Date.now()
+  };
+  save();
+  if (tab === 4) render();
+}
+
+function parseAuthUrlFragment(rawUrl) {
+  if (!rawUrl) return false;
+  var str = String(rawUrl);
+  var hashPart = str.indexOf("#") >= 0 ? str.split("#")[1] : "";
+  var queryPart = str.indexOf("?") >= 0 ? str.split("?")[1].split("#")[0] : "";
+  var params = new URLSearchParams(hashPart || queryPart || "");
+  var accessToken = params.get("access_token");
+  var refreshToken = params.get("refresh_token") || "";
+  if (!accessToken) return false;
+  var baseUrl = cleanSupabaseUrl();
+  if (!baseUrl) {
+    applyAuthSession({ access_token: accessToken, refresh_token: refreshToken }, "vk");
+    setAuthStatus("Вход через VK ID выполнен.");
+    return true;
+  }
+  fetch(baseUrl + "/auth/v1/user", {
+    headers: {
+      "apikey": SUPABASE_PUBLISHABLE_KEY,
+      "Authorization": "Bearer " + accessToken
+    }
+  }).then(function (r) { return r.ok ? r.json() : null; }).then(function (u) {
+    applyAuthSession({ access_token: accessToken, refresh_token: refreshToken, user: u || {} }, "vk");
+    setAuthStatus("Аккаунт привязан (VK ID). Локальные заказы и база сохранены.");
+  }).catch(function () {
+    applyAuthSession({ access_token: accessToken, refresh_token: refreshToken }, "vk");
+    setAuthStatus("Вход через VK ID выполнен.");
+  });
+  return true;
+}
+
+function initAuthDeepLinkListener() {
+  parseAuthUrlFragment(window.location.href || "");
+  window.addEventListener("hashchange", function () {
+    parseAuthUrlFragment(window.location.href || "");
+  });
+  try {
+    var capApp = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App;
+    if (capApp && typeof capApp.addListener === "function") {
+      capApp.addListener("appUrlOpen", function (event) {
+        if (event && event.url) parseAuthUrlFragment(event.url);
+      });
+    }
+  } catch (e) {}
+}
+
+async function emailAuth(mode) {
+  if (authBusy) return;
+  if (!hasSupabaseConfig()) {
+    setAuthStatus("Ключи Supabase не подставлены в сборку.");
+    return;
+  }
+  var emailEl = $("authEmail");
+  var passEl = $("authPass");
+  var email = emailEl ? String(emailEl.value || "").trim() : "";
+  var password = passEl ? String(passEl.value || "") : "";
+  if (!email || !password) {
+    setAuthStatus("Введите e-mail и пароль.");
+    return;
+  }
+  if (password.length < 6) {
+    setAuthStatus("Пароль должен быть не короче 6 символов.");
+    return;
+  }
+
+  authBusy = true;
+  setAuthStatus(mode === "signup" ? "Создаю аккаунт…" : "Выполняю вход…");
+  var baseUrl = cleanSupabaseUrl();
+  var endpoint = mode === "signup"
+    ? (baseUrl + "/auth/v1/signup")
+    : (baseUrl + "/auth/v1/token?grant_type=password");
+
+  try {
+    var resp = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "apikey": SUPABASE_PUBLISHABLE_KEY,
+        "Authorization": "Bearer " + SUPABASE_PUBLISHABLE_KEY
+      },
+      body: JSON.stringify({ email: email, password: password })
+    });
+    var data = await resp.json().catch(function () { return {}; });
+    if (!resp.ok) {
+      throw new Error(data.msg || data.error_description || data.message || ("HTTP " + resp.status));
+    }
+    if (data && data.access_token) {
+      applyAuthSession(data, "email");
+      setAuthStatus(mode === "signup"
+        ? "Аккаунт создан и привязан к вашим данным ✅"
+        : "Вход выполнен, данные сохранены в аккаунте ✅");
+    } else if (mode === "signup") {
+      setAuthStatus("Аккаунт создан. Проверьте почту для подтверждения (если включено в Supabase) и войдите.");
+    } else {
+      setAuthStatus("Не удалось получить сессию.");
+    }
+  } catch (err) {
+    setAuthStatus("Ошибка входа: " + (err && err.message || err));
+  } finally {
+    authBusy = false;
+  }
+}
+
+function startVkAuth() {
+  if (!hasSupabaseConfig()) {
+    setAuthStatus("Ключи Supabase не подставлены в сборку.");
+    return;
+  }
+  var baseUrl = cleanSupabaseUrl();
+  var vkUrl = baseUrl + "/auth/v1/authorize?provider=vkontakte&redirect_to=" + encodeURIComponent(AUTH_REDIRECT_URL);
+  setAuthStatus("Открываю вход через VK ID…");
+  try {
+    window.open(vkUrl, "_blank", "noopener,noreferrer");
+  } catch (e) {
+    window.location.href = vkUrl;
+  }
+}
+
+function signOutAccount() {
+  var oldHash = S.contributorHash;
+  S.auth = null;
+  S.contributorHash = oldHash;
+  save();
+  setAuthStatus("Вы вышли из аккаунта. Локальные заказы и оффлайн-режим сохранены.");
+  render();
+}
+
+function authCard() {
+  var warnHtml = '<div class="mu" style="margin-bottom:8px;line-height:1.4">'
+    + 'Вход необязателен: без аккаунта приложение работает оффлайн, но при потере или смене телефона без JSON-бэкапа локальная история может пропасть. При входе ваши заказы и ID контрибьютора сохраняются в связке с аккаунтом.'
+    + '</div>';
+
+  if (S.auth && (S.auth.email || S.auth.userId)) {
+    var who = esc(S.auth.email || ("ID: " + String(S.auth.userId).slice(0, 8) + "…"));
+    var prov = esc(String(S.auth.provider || "account").toUpperCase());
+    return '<div class="c"><h2>Аккаунт (по желанию)</h2>'
+      + '<div class="r"><span>Статус</span><span class="ok">Вошёл (' + prov + ')</span></div>'
+      + '<div class="r"><span>Профиль</span><span>' + who + '</span></div>'
+      + '<div id="authSt" class="mu" style="margin-top:6px">' + esc(authMsg || "Данные защищены аккаунтом") + '</div>'
+      + '<button class="b s" onclick="signOutAccount()">Выйти из аккаунта</button></div>';
+  }
+
+  return '<div class="c"><h2>Аккаунт (по желанию)</h2>'
+    + warnHtml
+    + '<div class="g2"><label>E-mail<input id="authEmail" type="email" inputmode="email" placeholder="driver@mail.ru"></label>'
+    + '<label>Пароль<input id="authPass" type="password" placeholder="минимум 6 символов"></label></div>'
+    + '<div class="g2" style="margin-top:8px"><button class="b s" style="margin:0" onclick="emailAuth(\'signin\')">Войти по e-mail</button>'
+    + '<button class="b s" style="margin:0" onclick="emailAuth(\'signup\')">Создать аккаунт</button></div>'
+    + '<button class="b s" onclick="startVkAuth()">Войти через VK ID</button>'
+    + '<div id="authSt" class="mu" style="margin-top:6px">' + esc(authMsg || "Работает анонимный оффлайн-режим") + '</div></div>';
 }
 
 function makeOrderUid(o) {
@@ -1080,7 +1262,7 @@ function copyJsonBackup() {
 }
 
 function expJson() {
-  var raw = JSON.stringify({ v: 8, exportedAt: Date.now(), set: S.set, o: S.o, exp: S.exp, syncQueue: S.syncQueue, contributorHash: S.contributorHash, historyExported: !!S.historyExported }, null, 2);
+  var raw = JSON.stringify({ v: 9, exportedAt: Date.now(), set: S.set, o: S.o, exp: S.exp, syncQueue: S.syncQueue, contributorHash: S.contributorHash, historyExported: !!S.historyExported, auth: S.auth || null }, null, 2);
   var e = $("im");
   var fname = "taxi-backup-" + day(Date.now()) + ".json";
   if (!TX) TX = resolveTaxiPlugin();
@@ -1181,7 +1363,8 @@ function vSet() {
     ["perKm", "Цена за км, ₽"],
     ["perMin", "Цена за мин, ₽"]
   ];
-  return '<div class="c"><h2>Настройки и оценка цены</h2><div class="g2">' + F.map(function (x) { return '<label>' + x[1] + '<input type="number" step="any" inputmode="decimal" value="' + S.set[x[0]] + '" oninput="st(\'' + x[0] + '\',this.value)"></label>'; }).join("") + '</div></div>'
+  return authCard()
+    + '<div class="c"><h2>Настройки и оценка цены</h2><div class="g2">' + F.map(function (x) { return '<label>' + x[1] + '<input type="number" step="any" inputmode="decimal" value="' + S.set[x[0]] + '" oninput="st(\'' + x[0] + '\',this.value)"></label>'; }).join("") + '</div></div>'
     + ovCard() + updCard() + '<button class="b s" onclick="if(confirm(\'Удалить все заказы?\')){S.o=[];S.exp=[];S.syncQueue=[];S.historyExported=false;save();render()}">Удалить все заказы</button>';
 }
 function st(k, v) { var x = parseFloat(String(v).replace(",", ".")); S.set[k] = isFinite(x) ? x : 0; save(); }
@@ -1194,6 +1377,7 @@ function st(k, v) { var x = parseFloat(String(v).replace(",", ".")); S.set[k] = 
   document.head.appendChild(stEl);
 })();
 
+initAuthDeepLinkListener();
 render();
 hydrateFromNativeDb().then(function () {
   importDumps(false);
