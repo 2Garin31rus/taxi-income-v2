@@ -921,3 +921,10 @@ hydrateFromNativeDb().then(function () {
   importDumps(false);
   setTimeout(function () { checkAndUpdate(true); }, 1500);
 });
+(function () {
+  var stEl = document.createElement("style");
+  stEl.textContent =
+    "select{background:#1e1e1c!important;color:#f3f3ef!important;border:1px solid rgba(255,255,255,.16)!important;border-radius:10px!important;padding:8px 10px!important;width:100%!important;font-size:15px!important;}" +
+    "select option{background:#1e1e1c!important;color:#f3f3ef!important;}";
+  document.head.appendChild(stEl);
+})();
