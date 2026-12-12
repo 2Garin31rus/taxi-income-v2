@@ -16,6 +16,10 @@ var marketStatsCache = [];
 var authMsg = "";
 var authBusy = false;
 
+var adminNotice = null;
+var adminNoticeDismissed = false;
+var adminNoticeFetchedOnce = false;
+
 try { S = JSON.parse(localStorage.getItem(K)); } catch (e) {}
 S = S || {};
 S.set = Object.assign({
@@ -278,6 +282,65 @@ function hasSupabaseConfig() {
     cleanSupabaseUrl() &&
     SUPABASE_PUBLISHABLE_KEY && SUPABASE_PUBLISHABLE_KEY.indexOf("__") !== 0
   );
+}
+
+function dismissAdminNotice() {
+  adminNoticeDismissed = true;
+  renderAdminNotice();
+}
+
+function renderAdminNotice() {
+  var host = $("adminNoticeBox");
+  if (!host) {
+    var v = $("v");
+    if (!v || !v.parentNode) return;
+    host = document.createElement("div");
+    host.id = "adminNoticeBox";
+    v.parentNode.insertBefore(host, v);
+  }
+  if (adminNoticeDismissed || !adminNotice || !adminNotice.enabled) {
+    host.innerHTML = "";
+    return;
+  }
+  var txt = String(adminNotice.message || "").trim();
+  if (!txt) {
+    host.innerHTML = "";
+    return;
+  }
+  var ttl = String(adminNotice.title || "Сообщение от администратора").trim() || "Сообщение от администратора";
+  host.innerHTML = '<div class="c" style="border:1px solid rgba(255,200,70,.45);background:rgba(255,200,70,.08);margin-bottom:10px">'
+    + '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">'
+    + '<h2 style="margin:0">' + esc(ttl) + '</h2>'
+    + '<button type="button" class="x" onclick="dismissAdminNotice()">Закрыть</button>'
+    + '</div>'
+    + '<div style="line-height:1.45;white-space:pre-line">' + esc(txt) + '</div>'
+    + '</div>';
+}
+
+async function initAdminNoticeOnce() {
+  if (adminNoticeFetchedOnce) {
+    renderAdminNotice();
+    return;
+  }
+  adminNoticeFetchedOnce = true;
+  if (!hasSupabaseConfig()) return;
+  var baseUrl = cleanSupabaseUrl();
+  var url = baseUrl + "/rest/v1/app_notice?id=eq.1&select=enabled,title,message&limit=1";
+  try {
+    var resp = await fetch(url, {
+      headers: {
+        "apikey": SUPABASE_PUBLISHABLE_KEY,
+        "Authorization": "Bearer " + SUPABASE_PUBLISHABLE_KEY
+      },
+      cache: "no-store"
+    });
+    if (!resp.ok) return;
+    var rows = await resp.json().catch(function () { return []; });
+    if (Array.isArray(rows) && rows.length) {
+      adminNotice = rows[0];
+      renderAdminNotice();
+    }
+  } catch (e) {}
 }
 
 function setAuthStatus(txt) {
@@ -1026,6 +1089,7 @@ function render() {
   else if (tab == 3) h = vHist();
   else h = vSet();
   $("v").innerHTML = h;
+  renderAdminNotice();
   if (tab == 4) ovStatus();
   $("nav").innerHTML = ["🚕|Смена", "📋|Заказы", "💰|База цен", "📊|История", "⚙️|Настр."].map(function (x, i) {
     var p = x.split("|");
@@ -1363,6 +1427,7 @@ function st(k, v) { var x = parseFloat(String(v).replace(",", ".")); S.set[k] = 
 
 initAuthDeepLinkListener();
 render();
+initAdminNoticeOnce();
 hydrateFromNativeDb().then(function () {
   importDumps(false);
   flushMarketQueue();
