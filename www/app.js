@@ -19,6 +19,7 @@ var authBusy = false;
 var adminNotice = null;
 var adminNoticeDismissed = false;
 var adminNoticeFetchedOnce = false;
+var lastPresenceSentAt = 0;
 
 try { S = JSON.parse(localStorage.getItem(K)); } catch (e) {}
 S = S || {};
@@ -282,6 +283,33 @@ function hasSupabaseConfig() {
     cleanSupabaseUrl() &&
     SUPABASE_PUBLISHABLE_KEY && SUPABASE_PUBLISHABLE_KEY.indexOf("__") !== 0
   );
+}
+
+async function heartbeatPresence(force) {
+  if (!hasSupabaseConfig() || !S.contributorHash) return;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+  var now = Date.now();
+  if (!force && (now - lastPresenceSentAt) < 60 * 1000) return;
+  lastPresenceSentAt = now;
+
+  var baseUrl = cleanSupabaseUrl();
+  var url = baseUrl + "/rest/v1/app_presence?on_conflict=contributor_hash";
+  var nowIso = new Date(now).toISOString();
+  try {
+    await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "apikey": SUPABASE_PUBLISHABLE_KEY,
+        "Authorization": "Bearer " + SUPABASE_PUBLISHABLE_KEY,
+        "Prefer": "resolution=merge-duplicates,return=minimal"
+      },
+      body: JSON.stringify([{
+        contributor_hash: S.contributorHash,
+        last_seen: nowIso
+      }])
+    });
+  } catch (e) {}
 }
 
 function dismissAdminNotice() {
@@ -807,16 +835,19 @@ document.addEventListener("visibilitychange", function () {
     hydrateFromNativeDb();
     importDumps(false);
     flushMarketQueue();
+    heartbeatPresence(false);
     setTimeout(function () { checkAndUpdate(true); }, 1500);
   }
 });
 window.addEventListener("online", function () {
   flushMarketQueue();
+  heartbeatPresence(false);
 });
 setInterval(function () {
   if (!document.hidden) {
     if (!TX) TX = resolveTaxiPlugin();
     if (TX) importDumps(false);
+    heartbeatPresence(false);
   }
 }, 3000);
 
@@ -1431,5 +1462,6 @@ initAdminNoticeOnce();
 hydrateFromNativeDb().then(function () {
   importDumps(false);
   flushMarketQueue();
+  heartbeatPresence(true);
   setTimeout(function () { checkAndUpdate(true); }, 1500);
 });
