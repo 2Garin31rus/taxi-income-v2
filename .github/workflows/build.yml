@@ -52,7 +52,28 @@ jobs:
           IS_PRIVATE: ${{ github.event.repository.private }}
           UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
           UPDATE_MANIFEST_URL: ${{ secrets.UPDATE_MANIFEST_URL }}
-        run: python3 scripts/prepare-android.py
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          VK_APP_ID: ${{ secrets.VK_APP_ID }}
+        run: |
+          python3 scripts/prepare-android.py
+          python3 -c '
+          import os, pathlib
+          sb_url = os.environ.get("SUPABASE_URL", "")
+          sb_key = os.environ.get("SUPABASE_PUBLISHABLE_KEY", "")
+          vk_id = os.environ.get("VK_APP_ID", "")
+          targets = [
+              pathlib.Path("www/app.js"),
+              pathlib.Path("android/app/src/main/assets/public/app.js")
+          ]
+          for p in targets:
+              if p.exists():
+                  txt = p.read_text(encoding="utf-8")
+                  txt = txt.replace("__SUPABASE_URL__", sb_url)
+                  txt = txt.replace("__SUPABASE_PUBLISHABLE_KEY__", sb_key)
+                  txt = txt.replace("__VK_APP_ID__", vk_id)
+                  p.write_text(txt, encoding="utf-8")
+          '
 
       - name: Build signed release APK
         env:
