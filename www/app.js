@@ -313,8 +313,8 @@ function parseAuthUrlFragment(rawUrl) {
   if (!accessToken) return false;
   var baseUrl = cleanSupabaseUrl();
   if (!baseUrl) {
-    applyAuthSession({ access_token: accessToken, refresh_token: refreshToken }, "vk");
-    setAuthStatus("Вход через VK ID выполнен.");
+    applyAuthSession({ access_token: accessToken, refresh_token: refreshToken }, "email");
+    setAuthStatus("Вход выполнен.");
     return true;
   }
   fetch(baseUrl + "/auth/v1/user", {
@@ -323,11 +323,11 @@ function parseAuthUrlFragment(rawUrl) {
       "Authorization": "Bearer " + accessToken
     }
   }).then(function (r) { return r.ok ? r.json() : null; }).then(function (u) {
-    applyAuthSession({ access_token: accessToken, refresh_token: refreshToken, user: u || {} }, "vk");
-    setAuthStatus("Аккаунт привязан (VK ID). Локальные заказы и база сохранены.");
+    applyAuthSession({ access_token: accessToken, refresh_token: refreshToken, user: u || {} }, "email");
+    setAuthStatus("Аккаунт привязан. Локальные заказы и база сохранены.");
   }).catch(function () {
-    applyAuthSession({ access_token: accessToken, refresh_token: refreshToken }, "vk");
-    setAuthStatus("Вход через VK ID выполнен.");
+    applyAuthSession({ access_token: accessToken, refresh_token: refreshToken }, "email");
+    setAuthStatus("Вход выполнен.");
   });
   return true;
 }
@@ -404,21 +404,6 @@ async function emailAuth(mode) {
   }
 }
 
-function startVkAuth() {
-  if (!hasSupabaseConfig()) {
-    setAuthStatus("Ключи Supabase не подставлены в сборку.");
-    return;
-  }
-  var baseUrl = cleanSupabaseUrl();
-  var vkUrl = baseUrl + "/auth/v1/authorize?provider=custom%3Avk-id&redirect_to=" + encodeURIComponent(AUTH_REDIRECT_URL);
-  setAuthStatus("Открываю вход через VK ID…");
-  try {
-    window.open(vkUrl, "_blank", "noopener,noreferrer");
-  } catch (e) {
-    window.location.href = vkUrl;
-  }
-}
-
 function signOutAccount() {
   var oldHash = S.contributorHash;
   S.auth = null;
@@ -449,7 +434,6 @@ function authCard() {
     + '<label>Пароль<input id="authPass" type="password" placeholder="минимум 6 символов"></label></div>'
     + '<div class="g2" style="margin-top:8px"><button class="b s" style="margin:0" onclick="emailAuth(\'signin\')">Войти по e-mail</button>'
     + '<button class="b s" style="margin:0" onclick="emailAuth(\'signup\')">Создать аккаунт</button></div>'
-    + '<button class="b s" onclick="startVkAuth()">Войти через VK ID</button>'
     + '<div id="authSt" class="mu" style="margin-top:6px">' + esc(authMsg || "Работает анонимный оффлайн-режим") + '</div></div>';
 }
 
