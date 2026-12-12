@@ -14,6 +14,7 @@ S.set = Object.assign({
   baseFare: 120, perKm: 22, perMin: 8
 }, S.set || {});
 S.o = Array.isArray(S.o) ? S.o : [];
+S.exp = Array.isArray(S.exp) ? S.exp : [];
 S.ss = S.ss || null;
 
 var TX = null;
@@ -32,7 +33,7 @@ function persistNativeDb() {
   if (!TX) TX = resolveTaxiPlugin();
   if (!TX || typeof TX.saveDb !== "function") return;
   try {
-    var payload = JSON.stringify({ v: 4, savedAt: Date.now(), set: S.set, o: S.o, ss: S.ss || null });
+    var payload = JSON.stringify({ v: 5, savedAt: Date.now(), set: S.set, o: S.o, exp: S.exp, ss: S.ss || null });
     TX.saveDb({ json: payload });
   } catch (e) {}
 }
@@ -75,6 +76,10 @@ function hydrateFromNativeDb() {
         changed = true;
       }
       if (!S.ss && d.ss) { S.ss = d.ss; changed = true; }
+      if ((!S.exp || !S.exp.length) && Array.isArray(d.exp) && d.exp.length) {
+        S.exp = d.exp.slice();
+        changed = true;
+      }
       if (Array.isArray(d.o) && d.o.length) {
         if (mergeOrdersFromList(d.o)) changed = true;
       }
@@ -101,6 +106,23 @@ function p2(n) { return String(n).padStart(2, "0"); }
 function day(t) { var d = new Date(t); return d.getFullYear() + "-" + p2(d.getMonth() + 1) + "-" + p2(d.getDate()); }
 function esc(x) { return String(x == null ? "" : x).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
 
+function normPayType(val) {
+  var s = String(val || "").toLowerCase();
+  if (/нал|cash/i.test(s)) return "cash";
+  return "card";
+}
+
+function expCatLabel(cat) {
+  var map = {
+    fuel: "Топливо/мойка",
+    wash: "Мойка/уборка",
+    food: "Еда/дорога",
+    fine: "Штраф/парковка",
+    other: "Прочее"
+  };
+  return map[cat] || "Прочее";
+}
+
 function calc(o) {
   var s = S.set;
   var sum = Number(o.sum) || 0, km = Number(o.km) || 0, ded = Number(o.ded) || 0;
@@ -114,11 +136,18 @@ function calc(o) {
   return { c: c, t: t, fu: fu, w: w, d: ded, net: net };
 }
 
+function dayExpenses(ds) {
+  return (S.exp || []).filter(function (x) { return x && x.t && day(x.t) === ds; });
+}
+
 function stats(list) {
-  var a = { n: list.length, sum: 0, net: 0, c: 0, t: 0, fu: 0, w: 0, d: 0, km: 0, r: 0 };
+  var a = { n: list.length, sum: 0, cashSum: 0, cardSum: 0, net: 0, c: 0, t: 0, fu: 0, w: 0, d: 0, km: 0, r: 0, extraExp: 0, cashExp: 0, cardExp: 0 };
   list.forEach(function (o) {
     var k = calc(o);
-    a.sum += Number(o.sum) || 0;
+    var s = Number(o.sum) || 0;
+    a.sum += s;
+    if (normPayType(o.pay) === "cash") a.cashSum += s;
+    else a.cardSum += s;
     a.km += Number(o.km) || 0;
     a.net += k.net;
     a.c += k.c;
@@ -131,11 +160,24 @@ function stats(list) {
 }
 
 function dayList(ds) { return S.o.filter(function (x) { return x.t && day(x.t) === ds; }); }
+
 function dayStats(ds) {
   var a = stats(dayList(ds));
-  if (a.n) { a.r = Number(S.set.rent) || 0; a.net -= a.r; }
+  var exList = dayExpenses(ds);
+  exList.forEach(function (e) {
+    var amt = Number(e.amount) || 0;
+    a.extraExp += amt;
+    if (normPayType(e.pay) === "cash") a.cashExp += amt;
+    else a.cardExp += amt;
+  });
+  if (a.n || a.extraExp > 0) {
+    a.r = Number(S.set.rent) || 0;
+    a.net = a.net - a.r - a.extraExp;
+  }
+  a.cashInHand = a.cashSum - a.cashExp;
   return a;
 }
+
 function row(l, v, cl) { return '<div class="r"><span>' + l + '</span><span class="' + (cl || "") + '">' + v + '</span></div>'; }
 
 function isIntercityText(txt) {
@@ -346,9 +388,19 @@ function rateTag(o) {
   if (!m || m.rate == null) return "";
   return '<b class="' + vd(m.rate) + '">● ' + Math.round(m.rate) + ' ₽/час</b><br>';
 }
-function rateLine() {
+function rateLine(d) {
+  var ds = day(Date.now());
+  var statsObj = d || dayStats(ds);
+  if (S.ss) {
+    var mins = Math.max(1, Math.floor((Date.now() - S.ss) / 60000));
+    var hrsShift = mins / 60;
+    if (mins >= 5) {
+      var shiftPace = statsObj.net / hrsShift;
+      return '<div class="' + vd(shiftPace) + '" style="margin-top:6px;font-weight:600">Темп смены: ≈ ' + Math.round(shiftPace) + ' ₽/час · норма ' + S.set.norm + '</div>';
+    }
+  }
   var h = 0, n = 0;
-  dayList(day(Date.now())).forEach(function (o) {
+  dayList(ds).forEach(function (o) {
     var m = MM.get(o);
     if (m && m.hrs > 0) { h += m.hrs; n += m.net; }
   });
@@ -574,17 +626,71 @@ function fd(t) { var d = new Date(t); return p2(d.getDate()) + "." + p2(d.getMon
 function go(i) { tab = i; pend = -1; render(); }
 
 function vShift() {
-  var d = dayStats(day(Date.now())), g = Number(S.set.goal) || 0, left = Math.max(0, g - d.net), pc = g > 0 ? Math.min(100, Math.max(0, d.net / g * 100)) : 0;
+  var ds = day(Date.now());
+  var d = dayStats(ds);
+  var g = Number(S.set.goal) || 0;
+  var left = Math.max(0, g - d.net);
+  var pc = g > 0 ? Math.min(100, Math.max(0, d.net / g * 100)) : 0;
+  var exList = dayExpenses(ds).slice().reverse();
+
+  var expRowsHtml = exList.length
+    ? exList.map(function (e) {
+        var idx = S.exp.indexOf(e);
+        return '<div class="r"><span>' + esc(expCatLabel(e.category)) + ' · <span class="mu">' + (normPayType(e.pay) === "cash" ? "нал" : "безнал") + '</span></span>'
+          + '<span><b>−' + fExact(e.amount) + '</b><button class="x" onclick="delExpense(' + idx + ')">✕</button></span></div>';
+      }).join("")
+    : '<div class="mu" style="margin-top:6px">Доп. расходов за сегодня нет</div>';
+
   return '<div class="c big"><div class="mu">Чистыми сегодня</div><div class="n ' + (d.net >= 0 ? "ok" : "bad") + '">' + f(d.net) + '</div>'
-    + '<div class="pb"><i style="width:' + pc + '%"></i></div><div class="mu">' + (left > 0 ? 'До цели ' + f(g) + ' осталось ' + f(left) : 'Цель ' + f(g) + ' выполнена 🎉') + rateLine() + '</div></div>'
+    + '<div class="pb"><i style="width:' + pc + '%"></i></div><div class="mu">' + (left > 0 ? 'До цели ' + f(g) + ' осталось ' + f(left) : 'Цель ' + f(g) + ' выполнена 🎉') + rateLine(d) + '</div>'
+    + '<div style="margin-top:10px;padding-top:8px;border-top:1px solid rgba(255,255,255,.08)">'
+    + row("Наличные (заказы)", f(d.cashSum), "ok")
+    + row("Безнал (заказы)", f(d.cardSum))
+    + row("Нал на руках (после трат налом)", f(d.cashInHand), d.cashInHand >= 0 ? "ok" : "bad")
+    + '</div></div>'
     + '<div class="c"><div id="tm" class="mu" style="margin-bottom:6px"></div><button class="b s" style="margin:0" onclick="shift()">' + (S.ss ? 'Закончить смену' : 'Начать смену') + '</button></div>'
+    + '<div class="c"><h2>Быстрый расход сегодня</h2>'
+    + '<div class="g2"><label>Сумма, ₽<input id="exSum" type="number" step="any" inputmode="decimal" placeholder="300"></label>'
+    + '<label>Категория<select id="exCat"><option value="fuel">Топливо/мойка</option><option value="food">Еда/дорога</option><option value="fine">Штраф/парковка</option><option value="other">Прочее</option></select></label></div>'
+    + '<div class="g2" style="margin-top:8px"><label>Оплата<select id="exPay"><option value="cash">Наличными</option><option value="card">Безнал</option></select></label>'
+    + '<div style="display:flex;align-items:flex-end"><button class="b s" style="margin:0;width:100%" onclick="addExpense()">+ Записать расход</button></div></div>'
+    + '<div id="exMsg" class="mu" style="margin-top:6px"></div>'
+    + '<div style="margin-top:8px">' + expRowsHtml + '</div></div>'
     + '<div class="c"><h2>Живой экран Яндекса</h2><div id="sc" class="mu">' + (TX ? (lastScreenStatus || "Плашка считает входящие заказы, следит за поездкой в пути и сохраняет расчёт.") : "Работает в APK через службу специальных возможностей.") + '</div>'
     + (TX ? '<button class="b s" onclick="importDumps(true)">Забрать завершённые с экрана</button>' : '') + '</div>'
     + '<div class="c"><h2>Ручной ввод / запасной вариант</h2><div class="g"><label>Сумма, ₽<input id="s" type="number" step="any" inputmode="decimal"></label><label>Км<input id="k" type="number" step="any" inputmode="decimal"></label><label>Минут<input id="m" type="number" step="any" inputmode="decimal"></label></div>'
-    + '<div class="g2" style="margin-top:8px"><label>Комиссия, ₽ (если не взял парсер)<input id="cm" type="number" step="any" inputmode="decimal"></label><label>Автоплатежи, ₽<input id="dd" type="number" step="any" inputmode="decimal"></label></div><div id="mt" class="mu" style="margin-top:8px"></div>'
+    + '<div class="g2" style="margin-top:8px"><label>Оплата<select id="py"><option value="card">Безнал</option><option value="cash">Наличные</option></select></label><label>Комиссия, ₽<input id="cm" type="number" step="any" inputmode="decimal"></label></div>'
+    + '<div style="margin-top:8px"><label>Автоплатежи, ₽<input id="dd" type="number" step="any" inputmode="decimal"></label></div><div id="mt" class="mu" style="margin-top:8px"></div>'
     + '<button class="b" onclick="add()">Добавить заказ</button>'
     + '<label class="b s" style="color:var(--tx);font-size:15px">📷 Запасной вариант: из скриншотов<input type="file" accept="image/*" multiple onchange="ocr(this.files)"></label><div id="oc" class="mu" style="margin-top:8px"></div></div>'
-    + '<div class="c"><h2>Расходы сегодня</h2>' + row("Выручка", fExact(d.sum)) + row("Комиссия", "−" + fExact(d.c)) + row("Налог", "−" + fExact(d.t)) + row("Бензин", "−" + fExact(d.fu)) + row("Износ и ТО", "−" + fExact(d.w)) + (d.d ? row("Автоплатежи (справочно)", fExact(d.d)) : "") + row("Аренда авто", "−" + fExact(d.r)) + '</div>';
+    + '<div class="c"><h2>Расходы сегодня</h2>' + row("Выручка грязными", fExact(d.sum)) + row("Наличные / Безнал", f(d.cashSum) + " / " + f(d.cardSum)) + row("Комиссия", "−" + fExact(d.c)) + row("Налог", "−" + fExact(d.t)) + row("Бензин (по км)", "−" + fExact(d.fu)) + row("Износ и ТО", "−" + fExact(d.w)) + row("Доп. расходы", "−" + fExact(d.extraExp)) + (d.d ? row("Автоплатежи (справочно)", fExact(d.d)) : "") + row("Аренда авто", "−" + fExact(d.r)) + '</div>';
+}
+
+function addExpense() {
+  var amt = num("exSum");
+  var msg = $("exMsg");
+  if (!(amt > 0)) {
+    if (msg) msg.textContent = "Введите сумму расхода больше 0";
+    return;
+  }
+  var catEl = $("exCat");
+  var payEl = $("exPay");
+  S.exp.push({
+    id: "exp_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+    t: Date.now(),
+    amount: amt,
+    category: catEl ? catEl.value : "other",
+    pay: payEl ? payEl.value : "cash"
+  });
+  save();
+  render();
+}
+
+function delExpense(idx) {
+  if (idx < 0 || idx >= S.exp.length) return;
+  S.exp.splice(idx, 1);
+  save();
+  render();
 }
 
 function shift() { if (S.ss) { S.ss = null; } else { S.ss = Date.now(); } save(); render(); }
@@ -592,19 +698,21 @@ function tick() {
   var e = $("tm"); if (!e) return;
   if (!S.ss) { e.textContent = "Смена не начата"; return; }
   var m = Math.floor((Date.now() - S.ss) / 60000), d = dayStats(day(Date.now()));
-  e.textContent = "Смена идёт " + Math.floor(m / 60) + " ч " + m % 60 + " мин" + (m > 5 ? " · " + f(d.net / (m / 60)) + "/час" : "");
+  e.textContent = "Смена идёт " + Math.floor(m / 60) + " ч " + m % 60 + " мин" + (m > 5 ? " · " + f(d.net / (m / 60)) + "/час чистыми" : "");
 }
 setInterval(tick, 30000);
 
-function num(i) { var x = parseFloat(String($(i).value).replace(",", ".")); return isFinite(x) ? x : 0; }
+function num(i) { var el = $(i); if (!el) return 0; var x = parseFloat(String(el.value).replace(",", ".")); return isFinite(x) ? x : 0; }
 function add() {
   var s = num("s"); if (!(s > 0)) { var oc = $("oc"); if (oc) oc.textContent = "Введите сумму заказа"; return; }
   var t = meta && meta.t ? meta.t : Date.now(), cr = String($("cm").value).trim();
   var manualCom = cr === "" ? null : num("cm");
-  var o = { t: t, _ts: Date.now(), _isNetSum: !!(meta && meta._isNetSum), sum: s, km: num("k"), min: num("m"), com: manualCom, ded: num("dd") };
+  var pyEl = $("py");
+  var chosenPay = (meta && meta.pay) ? meta.pay : (pyEl ? pyEl.value : "card");
+  var o = { t: t, _ts: Date.now(), _isNetSum: !!(meta && meta._isNetSum), sum: s, km: num("k"), min: num("m"), com: manualCom, ded: num("dd"), pay: chosenPay };
   var pre = meta && meta.pre;
   if (meta) {
-    o.id = meta.id || ""; o.tariff = meta.tariff || ""; o.pay = meta.pay || "";
+    o.id = meta.id || ""; o.tariff = meta.tariff || ""; o.pay = meta.pay || chosenPay;
     o.from = shortPlace(meta.from || ""); o.to = shortPlace(meta.to || "");
     if (meta.com != null && meta.com !== "") o.com = Number(meta.com);
     if (pre) o.pre = 1;
@@ -630,7 +738,8 @@ function vOrders() {
   if (!l.length) return '<div class="c mu">Заказов ещё нет. Откройте завершённый заказ в Яндексе — данные подтянутся с экрана.</div>';
   return '<div class="c"><h2>Последние заказы</h2>' + l.map(function (o) {
     var i = S.o.indexOf(o), k = calc(o);
-    var metaLine = [];
+    var payBadge = normPayType(o.pay) === "cash" ? "нал" : "безнал";
+    var metaLine = [payBadge];
     if (o.id) metaLine.push("№" + o.id);
     if (o.km) metaLine.push(o.km + " км");
     if (o.min) metaLine.push(o.min + " мин");
@@ -645,7 +754,9 @@ function vOrders() {
 function del(i) { if (pend == i) { S.o.splice(i, 1); pend = -1; save(); } else pend = i; render(); }
 
 function vHist() {
-  var ds = {}; S.o.forEach(function (o) { if (o.t) ds[day(o.t)] = 1; });
+  var ds = {};
+  S.o.forEach(function (o) { if (o.t) ds[day(o.t)] = 1; });
+  (S.exp || []).forEach(function (e) { if (e && e.t) ds[day(e.t)] = 1; });
   var keys = Object.keys(ds).sort().reverse();
   var now = new Date(), mk = now.getFullYear() + "-" + p2(now.getMonth() + 1), ms = 0, mg = 0, dn = 0, best = null, worst = null;
   var rows = keys.map(function (k) {
@@ -699,7 +810,7 @@ function copyJsonBackup() {
 }
 
 function expJson() {
-  var raw = JSON.stringify({ v: 4, exportedAt: Date.now(), set: S.set, o: S.o }, null, 2);
+  var raw = JSON.stringify({ v: 5, exportedAt: Date.now(), set: S.set, o: S.o, exp: S.exp }, null, 2);
   var e = $("im");
   var fname = "taxi-backup-" + day(Date.now()) + ".json";
   if (!TX) TX = resolveTaxiPlugin();
@@ -734,6 +845,14 @@ function impJson(file) {
       var d = JSON.parse(String(r.result));
       if (!d || typeof d !== "object") throw new Error("некорректный JSON");
       if (d.set && typeof d.set === "object") S.set = Object.assign({}, S.set, d.set);
+      if (Array.isArray(d.exp)) {
+        d.exp.forEach(function (exItem) {
+          if (!exItem || !(Number(exItem.amount) > 0) || !exItem.t) return;
+          if (!S.exp.some(function (cur) { return cur.id && exItem.id && cur.id === exItem.id; })) {
+            S.exp.push(exItem);
+          }
+        });
+      }
       var added = 0;
       if (Array.isArray(d.o)) {
         d.o.forEach(function (x) {
@@ -793,7 +912,7 @@ function vSet() {
     ["perMin", "Цена за мин, ₽"]
   ];
   return '<div class="c"><h2>Настройки и оценка цены</h2><div class="g2">' + F.map(function (x) { return '<label>' + x[1] + '<input type="number" step="any" inputmode="decimal" value="' + S.set[x[0]] + '" oninput="st(\'' + x[0] + '\',this.value)"></label>'; }).join("") + '</div></div>'
-    + ovCard() + updCard() + '<button class="b s" onclick="if(confirm(\'Удалить все заказы?\')){S.o=[];save();render()}">Удалить все заказы</button>';
+    + ovCard() + updCard() + '<button class="b s" onclick="if(confirm(\'Удалить все заказы?\')){S.o=[];S.exp=[];save();render()}">Удалить все заказы</button>';
 }
 function st(k, v) { var x = parseFloat(String(v).replace(",", ".")); S.set[k] = isFinite(x) ? x : 0; save(); }
 
