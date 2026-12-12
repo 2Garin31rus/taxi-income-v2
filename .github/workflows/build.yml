@@ -39,8 +39,11 @@ jobs:
       - name: Decode release keystore from secret
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/taxi-release.jks"
+          keytool -list -v -keystore "$RUNNER_TEMP/taxi-release.jks" -alias "$KEY_ALIAS" -storepass "$KEYSTORE_PASS" | grep -E "SHA1:|SHA256:"
 
       - name: Prepare Android project, version, and native files
         env:
