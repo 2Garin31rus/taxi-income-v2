@@ -43,7 +43,7 @@ function persistNativeDb() {
   if (!TX || typeof TX.saveDb !== "function") return;
   try {
     var payload = JSON.stringify({
-      v: 6,
+      v: 7,
       savedAt: Date.now(),
       set: S.set,
       o: S.o,
@@ -250,9 +250,17 @@ function pushCfg() {
   if (TX) try { TX.saveConfig({ json: cfgJson() }); } catch (e) {}
 }
 
+function cleanSupabaseUrl() {
+  var u = String(SUPABASE_URL || "").trim();
+  if (!u || u.indexOf("__") === 0) return "";
+  u = u.replace(/\/+$/, "");
+  u = u.replace(/\/rest\/v1(?:\/.*)?$/i, "");
+  return u.replace(/\/+$/, "");
+}
+
 function hasSupabaseConfig() {
   return !!(
-    SUPABASE_URL && SUPABASE_URL.indexOf("__") !== 0 &&
+    cleanSupabaseUrl() &&
     SUPABASE_PUBLISHABLE_KEY && SUPABASE_PUBLISHABLE_KEY.indexOf("__") !== 0
   );
 }
@@ -295,7 +303,8 @@ function setSyncUiStatus(txt) {
 }
 
 async function flushMarketQueue() {
-  if (!hasSupabaseConfig()) {
+  var baseUrl = cleanSupabaseUrl();
+  if (!baseUrl || !(SUPABASE_PUBLISHABLE_KEY && SUPABASE_PUBLISHABLE_KEY.indexOf("__") !== 0)) {
     setSyncUiStatus("Ключи Supabase ещё не подставлены в сборку (в очереди: " + S.syncQueue.length + ").");
     return;
   }
@@ -310,7 +319,7 @@ async function flushMarketQueue() {
   }
 
   var batch = S.syncQueue.slice(0, 25);
-  var endpoint = SUPABASE_URL.replace(/\/+$/, "") + "/rest/v1/market_orders?on_conflict=client_order_uid";
+  var endpoint = baseUrl + "/rest/v1/market_orders";
   try {
     var resp = await fetch(endpoint, {
       method: "POST",
@@ -318,13 +327,13 @@ async function flushMarketQueue() {
         "Content-Type": "application/json",
         "apikey": SUPABASE_PUBLISHABLE_KEY,
         "Authorization": "Bearer " + SUPABASE_PUBLISHABLE_KEY,
-        "Prefer": "resolution=merge-duplicates,return=minimal"
+        "Prefer": "return=minimal"
       },
       body: JSON.stringify(batch)
     });
     if (!resp.ok) {
       var errTxt = await resp.text().catch(function () { return ""; });
-      throw new Error("HTTP " + resp.status + (errTxt ? " (" + errTxt.slice(0, 120) + ")" : ""));
+      throw new Error("HTTP " + resp.status + (errTxt ? " (" + errTxt.slice(0, 140) + ")" : ""));
     }
     var sentUids = {};
     batch.forEach(function (x) { sentUids[x.client_order_uid] = 1; });
@@ -339,8 +348,9 @@ async function flushMarketQueue() {
 }
 
 async function fetchMarketStats() {
-  if (!hasSupabaseConfig()) return;
-  var url = SUPABASE_URL.replace(/\/+$/, "") + "/rest/v1/market_stats?select=city,tariff,order_hour,sample_count,avg_rub_per_km,avg_rub_per_min,avg_price&limit=50";
+  var baseUrl = cleanSupabaseUrl();
+  if (!baseUrl || !(SUPABASE_PUBLISHABLE_KEY && SUPABASE_PUBLISHABLE_KEY.indexOf("__") !== 0)) return;
+  var url = baseUrl + "/rest/v1/market_stats?select=city,tariff,order_hour,sample_count,avg_rub_per_km,avg_rub_per_min,avg_price&limit=50";
   try {
     var resp = await fetch(url, {
       headers: {
@@ -356,6 +366,24 @@ async function fetchMarketStats() {
       if (tab === 2) render();
     }
   } catch (e) {}
+}
+
+async function syncNowForce() {
+  if (!hasSupabaseConfig()) {
+    setSyncUiStatus("Ключи Supabase не подставлены в сборку (в очереди: " + S.syncQueue.length + ").");
+    return;
+  }
+  if (!S.syncQueue.length && Array.isArray(S.o) && S.o.length) {
+    S.o.forEach(function (ord) {
+      enqueueMarketOrder(ord);
+    });
+  }
+  setSyncUiStatus("Синхронизирую… (в очереди: " + S.syncQueue.length + ")");
+  await flushMarketQueue();
+  await fetchMarketStats();
+  if (S.syncQueue.length === 0 && !marketStatsCache.length && syncStatusMsg.indexOf("Офлайн") === -1) {
+    setSyncUiStatus("Заказы отправлены (или очередь пуста), но market_stats пока вернул 0 строк.");
+  }
 }
 
 function setUpdMsg(msg) {
@@ -578,7 +606,7 @@ function vBase() {
   var cloudHtml = '<div class="c"><h2>Облачная синхронизация (Supabase)</h2>'
     + '<div id="sbSyncSt" class="mu" style="margin-bottom:6px">' + esc(syncStatusMsg || ("В очереди: " + S.syncQueue.length + " · " + (hasSupabaseConfig() ? "ключи подключены" : "ключи не заданы"))) + '</div>'
     + mRowsHtml
-    + '<button class="b s" onclick="flushMarketQueue()">Синхронизировать сейчас</button></div>';
+    + '<button class="b s" onclick="syncNowForce()">Синхронизировать сейчас</button></div>';
 
   return localHtml + cloudHtml;
 }
@@ -988,7 +1016,7 @@ function copyJsonBackup() {
 }
 
 function expJson() {
-  var raw = JSON.stringify({ v: 6, exportedAt: Date.now(), set: S.set, o: S.o, exp: S.exp, syncQueue: S.syncQueue, contributorHash: S.contributorHash }, null, 2);
+  var raw = JSON.stringify({ v: 7, exportedAt: Date.now(), set: S.set, o: S.o, exp: S.exp, syncQueue: S.syncQueue, contributorHash: S.contributorHash }, null, 2);
   var e = $("im");
   var fname = "taxi-backup-" + day(Date.now()) + ".json";
   if (!TX) TX = resolveTaxiPlugin();
