@@ -223,10 +223,19 @@ function calc(o) {
     "бизнес-spb": { base: 499, minInc: 7, kmInc: 2, perKm: 45, perMin: 22 },
     "премьер-spb": { base: 1019, minInc: 10, kmInc: 5, perKm: 41, perMin: 41 },
 
-    // Краснодар (если нет данных — базовые ставки)
-    "эконом-краснодар": { base: 120, minInc: 5, kmInc: 1, perKm: 22, perMin: 8 },
-    "комфорт-краснодар": { base: 150, minInc: 5, kmInc: 1, perKm: 28, perMin: 10 },
-    "бизнес-краснодар": { base: 200, minInc: 5, kmInc: 1, perKm: 35, perMin: 13 },
+    // Краснодар - точные данные с официального сайта Yandex Taxi
+    "эконом-краснодар": { base: 95, minInc: 2.7, kmInc: 0.9, perKm: 15, perMin: 7 },
+    "комфорт-краснодар": { base: 118.75, minInc: 2.7, kmInc: 0.9, perKm: 18.75, perMin: 11 },
+    "комфорт+а-краснодар": { base: 148.44, minInc: 2.7, kmInc: 0.9, perKm: 23.44, perMin: 12 },
+    "бизнес-краснодар": { base: 280, minInc: 2.7, kmInc: 0.9, perKm: 25, perMin: 12 },
+    "премьер-краснодар": { base: 370, minInc: 2.7, kmInc: 0.9, perKm: 36, perMin: 19 },
+    "детский-краснодар": { base: 95, minInc: 2.7, kmInc: 0.9, perKm: 15, perMin: 7 },
+    "грузовой-краснодар": { base: 704, minInc: 2.7, kmInc: 0.9, perKm: 30, perMin: 19 },
+    "экспресс-краснодар": { base: 107, minInc: 3.3, kmInc: 1.1, perKm: 22, perMin: 12 },
+
+    // Примечание: "Комфорт+" в интерфейсе называется "Комфорт+", но в parser.js это "Комфорт+"
+    // Мы сохраняем ключ с плюсом для совместимости
+    "комфорт+": { base: 148.44, minInc: 2.7, kmInc: 0.9, perKm: 23.44, perMin: 12 },
   };
 
   // Get tariff config (fallback to default settings)
@@ -252,7 +261,8 @@ function calc(o) {
 
   // Waiting time (if available from order)
   var waitTime = Number(o.wait || 0);
-  var freeWait = 5; // обычно 5 мин бесплатного ожидания
+  // Free waiting time varies by city and tariff
+  var freeWait = city === "Краснодар" && (tariff === "эконом" || tariff === "детский") ? 3 : 5;
   var waitCost = Math.max(0, waitTime - freeWait) * rate.perMin;
 
   // Surge multiplier (if available from order or screen)
@@ -261,12 +271,19 @@ function calc(o) {
   // Phone order surcharge (up to 3%)
   var phoneSurcharge = o.pay && /^по телефону/i.test(o.pay) ? 0.03 : 0;
 
-  // Extras: door-to-door, stops, pet/child seat
+  // Extras: door-to-door, stops, pet/child seat, ski/snowboard
   var extras = 0;
   if (o.from && o.to && /Дверь/i.test(o.from + " " + o.to)) extras += 48;
   if (o.from && o.to && /Стоп/i.test(o.from + " " + o.to)) extras += 24;
-  if (o.tariff && /Детский/i.test(o.tariff)) extras += 250;
-  if (o.tariff && /Питомец/i.test(o.tariff)) extras += 250;
+  if (o.tariff && /Детский/i.test(o.tariff)) {
+    // Детское кресло: 60-140₽ в зависимости от тарифа
+    if (tariff.includes("бизнес")) extras += 140;
+    else if (tariff.includes("премьер")) extras += 100;
+    else if (tariff.includes("детский")) extras += 60;
+    else extras += 100; // default
+  }
+  if (o.tariff && /Питомец/i.test(o.tariff)) extras += 100;
+  if (o.tariff && /Лыж|Сноуборд/i.test(o.tariff)) extras += 100;
 
   var totalEstimated = Math.round((estimatedPrice + waitCost + extras) * (1 + phoneSurcharge) * surge);
 
