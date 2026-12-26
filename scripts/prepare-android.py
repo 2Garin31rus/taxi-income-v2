@@ -128,7 +128,6 @@ def patch_manifest():
 
     perms = [
         "android.permission.INTERNET",
-        "android.permission.REQUEST_INSTALL_PACKAGES",
     ]
     existing_perms = {el.attrib.get(f"{{{ns}}}name") for el in root.findall("uses-permission")}
     for p in perms:
