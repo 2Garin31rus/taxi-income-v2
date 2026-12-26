@@ -193,7 +193,7 @@ function expCatLabel(cat) {
 
 function calc(o) {
   var s = S.set;
-  var sum = Number(o.sum) || 0, km = Number(o.km) || 0, ded = Number(o.ded) || 0;
+  var sum = Number(o.sum) || 0, km = Number(o.km) || 0, ded = Number(o.ded) || 0, min = Number(o.min) || 0;
   var hasParsedCom = (o.com != null && o.com !== "" && isFinite(Number(o.com)));
   var c = hasParsedCom ? Number(o.com) : sum * (Number(s.com) || 0) / 100;
   var baseAfterCom = o._isNetSum ? sum : Math.max(0, sum - c);
@@ -201,7 +201,90 @@ function calc(o) {
   var fu = km * (Number(s.cons) || 0) / 100 * (Number(s.fuel) || 0);
   var w = km * (Number(s.wear) || 0);
   var net = o._isNetSum ? (sum - t - fu - w) : (sum - c - t - fu - w);
-  return { c: c, t: t, fu: fu, w: w, d: ded, net: net };
+
+  // Enhanced price breakdown for Yandex Taxi (bundled minimums, surge, tariff classes)
+  var tariff = (o.tariff || "").toLowerCase();
+  var city = s.city || "Краснодар";
+
+  // Tariff rates per city (minimum included time+km, then per km/min)
+  // Source: taxi.yandex.com tariff pages (max prices as of 2026-12-26)
+  var tariffRates = {
+    // Москва / МО
+    "эконом": { base: 199, minInc: 7, kmInc: 2, perKm: 19, perMin: 11 },
+    "комфорт": { base: 249, minInc: 7, kmInc: 2, perKm: 25, perMin: 13 },
+    "бизнес": { base: 399, minInc: 7, kmInc: 2, perKm: 39, perMin: 19 },
+    "премьер": { base: 699, minInc: 10, kmInc: 5, perKm: 55, perMin: 29 },
+    "элит": { base: 999, minInc: 10, kmInc: 5, perKm: 79, perMin: 39 },
+    "экспресс": { base: 101, minInc: 3, kmInc: 1, perKm: 7, perMin: 5 },
+
+    // Санкт-Петербург
+    "эконом-spb": { base: 249, minInc: 7, kmInc: 2, perKm: 22, perMin: 13 },
+    "комфорт-spb": { base: 329, minInc: 7, kmInc: 2, perKm: 29, perMin: 15 },
+    "бизнес-spb": { base: 499, minInc: 7, kmInc: 2, perKm: 45, perMin: 22 },
+    "премьер-spb": { base: 1019, minInc: 10, kmInc: 5, perKm: 41, perMin: 41 },
+
+    // Краснодар (если нет данных — базовые ставки)
+    "эконом-краснодар": { base: 120, minInc: 5, kmInc: 1, perKm: 22, perMin: 8 },
+    "комфорт-краснодар": { base: 150, minInc: 5, kmInc: 1, perKm: 28, perMin: 10 },
+    "бизнес-краснодар": { base: 200, minInc: 5, kmInc: 1, perKm: 35, perMin: 13 },
+  };
+
+  // Get tariff config (fallback to default settings)
+  var key = tariff + (city === "Санкт-Петербург" ? "-spb" : city === "Краснодар" ? "-краснодар" : "");
+  var rate = tariffRates[key] || {
+    base: Number(s.baseFare) || 120,
+    minInc: 5,
+    kmInc: 1,
+    perKm: Number(s.perKm) || 22,
+    perMin: Number(s.perMin) || 8
+  };
+
+  // Calculate estimated price using Yandex logic:
+  // Base fare covers minInc minutes + kmInc km
+  // Extra time/distance charged at perMin/perKm rates
+  var baseTime = Math.min(min, rate.minInc);
+  var baseDist = Math.min(km, rate.kmInc);
+
+  var extraTime = Math.max(0, min - rate.minInc);
+  var extraDist = Math.max(0, km - rate.kmInc);
+
+  var estimatedPrice = rate.base + (extraTime * rate.perMin) + (extraDist * rate.perKm);
+
+  // Waiting time (if available from order)
+  var waitTime = Number(o.wait || 0);
+  var freeWait = 5; // обычно 5 мин бесплатного ожидания
+  var waitCost = Math.max(0, waitTime - freeWait) * rate.perMin;
+
+  // Surge multiplier (if available from order or screen)
+  var surge = Number(o.surge || 1.0);
+
+  // Phone order surcharge (up to 3%)
+  var phoneSurcharge = o.pay && /^по телефону/i.test(o.pay) ? 0.03 : 0;
+
+  // Extras: door-to-door, stops, pet/child seat
+  var extras = 0;
+  if (o.from && o.to && /Дверь/i.test(o.from + " " + o.to)) extras += 48;
+  if (o.from && o.to && /Стоп/i.test(o.from + " " + o.to)) extras += 24;
+  if (o.tariff && /Детский/i.test(o.tariff)) extras += 250;
+  if (o.tariff && /Питомец/i.test(o.tariff)) extras += 250;
+
+  var totalEstimated = Math.round((estimatedPrice + waitCost + extras) * (1 + phoneSurcharge) * surge);
+
+  return {
+    c: c,
+    t: t,
+    fu: fu,
+    w: w,
+    d: ded,
+    net: net,
+    estimatedPrice: estimatedPrice,
+    waitCost: waitCost,
+    surge: surge,
+    phoneSurcharge: phoneSurcharge,
+    extras: extras,
+    totalEstimated: totalEstimated,
+    rate: rate
+  };
 }
 
 function dayExpenses(ds) {
@@ -890,6 +973,12 @@ function setUpdMsg(msg) {
 }
 
 async function checkAndUpdate(silent) {
+  // Skip auto-update for store flavor (RuStore compliance)
+  if (IS_PRIVATE === "true") {
+    if (!silent) setUpdMsg("Автообновление отключено для RuStore-сборки.");
+    return;
+  }
+
   var now = Date.now();
   if (silent && (now - lastAutoCheck) < 15 * 60 * 1000) return;
   if (silent) lastAutoCheck = now;

@@ -119,10 +119,12 @@ def copy_native_files():
         )
 
 
-def patch_manifest():
+def patch_manifest(flavor="store"):
     manifest_path = os.path.join(ANDROID_DIR, "app", "src", "main", "AndroidManifest.xml")
     ns = "http://schemas.android.com/apk/res/android"
+    tools_ns = "http://schemas.android.com/tools"
     ET.register_namespace("android", ns)
+    ET.register_namespace("tools", tools_ns)
     tree = ET.parse(manifest_path)
     root = tree.getroot()
 
@@ -135,6 +137,13 @@ def patch_manifest():
             el = ET.Element("uses-permission")
             el.attrib[f"{{{ns}}}name"] = p
             root.insert(0, el)
+
+    # REQUEST_INSTALL_PACKAGES should be removed for store flavor (RuStore compliance)
+    if flavor == "store":
+        for el in root.findall("uses-permission"):
+            if el.attrib.get(f"{{{ns}}}name") == "android.permission.REQUEST_INSTALL_PACKAGES":
+                el.attrib[f"{{{tools_ns}}}node"] = "remove"
+                break
 
     app = root.find("application")
     if app is not None:
@@ -168,10 +177,27 @@ def patch_manifest():
     tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
 
 
-def patch_gradle_and_web(ver_name, version_code):
+def patch_gradle_and_web(ver_name, version_code, flavor="store"):
     gradle_path = os.path.join(ANDROID_DIR, "app", "build.gradle")
     with open(gradle_path, "r", encoding="utf-8") as f:
         g = f.read()
+
+    # Add productFlavors if not present
+    if "productFlavors" not in g:
+        flavors_block = """
+    flavorDimensions "distribution"
+    productFlavors {
+        store {
+            dimension "distribution"
+            applicationIdSuffix ".store"
+        }
+        sideload {
+            dimension "distribution"
+            applicationIdSuffix ".sideload"
+        }
+    }
+"""
+        g = re.sub(r"(android\s*\{[\s\S]*?compileSdkVersion\s+\d+[\s\S]*?defaultConfig\s*\{)", r"\1" + flavors_block + "\n", g, count=1)
 
     g = re.sub(r"versionCode\s+\d+", f"versionCode {version_code}", g)
     g = re.sub(r'versionName\s+"[^"]*"', f'versionName "{ver_name}"', g)
@@ -226,12 +252,17 @@ def patch_gradle_and_web(ver_name, version_code):
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description="Prepare Android build")
+    parser.add_argument("--flavor", choices=["store", "sideload"], default="store", help="Build flavor")
+    args = parser.parse_args()
+
     ver_name, version_code, run_num = load_version_info()
-    print(f"Preparing Android: versionName={ver_name}, versionCode={version_code} (run={run_num})")
+    print(f"Preparing Android: versionName={ver_name}, versionCode={version_code} (run={run_num}), flavor={args.flavor}")
     generate_icons()
     copy_native_files()
-    patch_manifest()
-    patch_gradle_and_web(ver_name, version_code)
+    patch_manifest(args.flavor)
+    patch_gradle_and_web(ver_name, version_code, args.flavor)
 
 
 if __name__ == "__main__":

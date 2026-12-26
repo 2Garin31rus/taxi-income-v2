@@ -111,6 +111,14 @@ function parseOrder(raw) {
   else if (/Безналичн|Оплата\s+карто/i.test(t)) o.pay = "Безналичные";
   else if (/Наличн/i.test(t)) o.pay = "Наличные";
 
+  // Waiting time (minutes)
+  var waitMatch = t.match(/Ожидание[^\d\n]*?(\d+)\s*мин/i);
+  if (waitMatch) o.wait = Number(waitMatch[1]);
+  
+  // Surge multiplier (e.g., "Коэффициент 1.5" or "Спрос 1.2x")
+  var surgeMatch = t.match(/(?:Коэффициент|Спрос)[^\d\n]*?(\d+(?:[.,]\d+)?)\s*[xх]?/i);
+  if (surgeMatch) o.surge = parseFloat(surgeMatch[1].replace(",", "."));
+  
   var stopRe = "(?=\\n\\s*Куда\\b|\\n\\s*Завершен|\\n\\s*Завершён|\\n\\s*Ваш\\s+доход|\\n\\s*Баллы\\s+лояльности|\\n\\s*Баллы\\s+приоритета|\\n\\s*Оплата\\s+от\\s+пассажира|\\n\\s*Комисси[а-я]*|\\n\\s*Автоплатежи|\\n\\s*Итого|\\n\\s*Расч[её]т\\s+стоимости|\\n\\s*Детали\\s+заказа|$)";
   var aSame = t.match(new RegExp("(?:^|\\n)\\s*Откуда[ \\t]+([^\\n]+)" + stopRe, "i"));
   var aNext = t.match(new RegExp("(?:^|\\n)\\s*Откуда[ \\t]*\\n+([\\s\\S]*?)" + stopRe, "i"));
